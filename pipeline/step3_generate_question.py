@@ -92,20 +92,10 @@ async def run_step3(
         try:
             result = parse_json_safe(response)
         except ValueError:
-            pass
-
-    # Strategy 3: LLM output the question as plain text — wrap it
-    if result is None or not isinstance(result, dict) or not result.get("new_problem"):
-        text = response.strip()
-        if len(text) > 50:
-            print(f"    [Step3] No JSON markers found, using response text as new_problem")
-            result = {
-                "new_problem": text,
-                "new_answer": entity_result["entity"],
-                "problem_topic": seed_entry["problem_topic"],
-            }
-        else:
-            raise ValueError(f"Step3: cannot parse response and text too short:\n{response[:500]}")
+            raise ValueError(
+                f"Step3: JSON markers not found and response is not valid JSON.\n"
+                f"Response preview:\n{response[:500]}"
+            )
 
     new_problem = result.get("new_problem", "")
     new_answer = result.get("new_answer", entity_result["entity"])
