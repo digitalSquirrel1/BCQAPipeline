@@ -74,17 +74,65 @@ def _apply_overrides(config: dict, args: argparse.Namespace) -> dict:
 
 # ─── 进度追踪 ─────────────────────────────────────────────────────────────────
 
-def _count_completed(output_dir: Path) -> tuple[int, int]:
-    """统计 output_dir 下已完成的 entry 数量和已验证的 pair 数量。"""
+def _count_entry_entities(entry_dir: Path) -> tuple[int, int]:
+    """返回单个 entry 目录下的 (completed_entities, total_entities)。
+
+    判定规则:
+      - total: step1_entities.json 中 entities 数组长度；文件不存在返回 (0,0)
+      - 单个 entity i 完成 iff 满足任一:
+        * done.marker 存在（整个 entry 完成，所有 entity 一并完成）
+        * step4_{i:02d}.json 存在（完整走完四步）
+        * step2_{i:02d}.json 存在且 is_valid=False（step2 判定无效丢弃）
+    """
+    step1_path = entry_dir / "step1_entities.json"
+    if not step1_path.exists():
+        return 0, 0
+    try:
+        entities = json.loads(step1_path.read_text(encoding="utf-8")).get("entities", [])
+        total = len(entities)
+    except Exception:
+        return 0, 0
+    if total == 0:
+        return 0, 0
+
+    # Fast path: 整个 entry 已完成
+    if (entry_dir / "done.marker").exists():
+        return total, total
+
+    completed = 0
+    for i in range(total):
+        if (entry_dir / f"step4_{i:02d}.json").exists():
+            completed += 1
+            continue
+        s2_path = entry_dir / f"step2_{i:02d}.json"
+        if s2_path.exists():
+            try:
+                s2 = json.loads(s2_path.read_text(encoding="utf-8"))
+                if not s2.get("is_valid", True):
+                    completed += 1
+            except Exception:
+                pass
+    return completed, total
+
+
+def _count_completed(output_dir: Path) -> tuple[int, int, int, int]:
+    """统计 output_dir 下的:
+      completed_entries, verified_pairs, completed_entities, total_entities
+    """
     completed = 0
     verified_pairs = 0
+    completed_entities = 0
+    total_entities = 0
     if not output_dir.exists():
-        return 0, 0
+        return 0, 0, 0, 0
     for entry_dir in output_dir.iterdir():
         if not entry_dir.is_dir() or entry_dir.name.startswith("_"):
             continue
         if (entry_dir / "done.marker").exists():
             completed += 1
+        ce, te = _count_entry_entities(entry_dir)
+        completed_entities += ce
+        total_entities += te
         verified_path = entry_dir / "new_pairs_verified.jsonl"
         if verified_path.exists():
             try:
@@ -92,7 +140,7 @@ def _count_completed(output_dir: Path) -> tuple[int, int]:
                 verified_pairs += len([l for l in text.splitlines() if l.strip()])
             except Exception:
                 pass
-    return completed, verified_pairs
+    return completed, verified_pairs, completed_entities, total_entities
 
 
 def _draw_progress_chart(jsonl_path: Path, chart_path: Path, total_tasks: int) -> None:
@@ -114,6 +162,9 @@ def _draw_progress_chart(jsonl_path: Path, chart_path: Path, total_tasks: int) -
     completed_list = [r["completed"] for r in records]
     ratios = [r["ratio"] for r in records]
     verified_list = [r.get("verified_pairs", 0) for r in records]
+    entity_completed_list = [r.get("completed_entities", 0) for r in records]
+    entity_total_list = [r.get("total_entities", 0) for r in records]
+    entity_ratios = [r.get("entity_ratio", 0) for r in records]
 
     # ── 统计信息 ──
     ts_objs = [datetime.datetime.fromisoformat(t) for t in timestamps]
@@ -189,6 +240,14 @@ def _draw_progress_chart(jsonl_path: Path, chart_path: Path, total_tasks: int) -
     <div class="value highlight">{verified_list[-1]}</div>
   </div>
   <div class="stat-card">
+    <div class="label">已完成 Entities</div>
+    <div class="value">{entity_completed_list[-1]} / {entity_total_list[-1]}</div>
+  </div>
+  <div class="stat-card">
+    <div class="label">Entity 完成比例</div>
+    <div class="value">{entity_ratios[-1]:.1%}</div>
+  </div>
+  <div class="stat-card">
     <div class="label">近 20min 平均速度</div>
     <div class="value">{avg_speed_20m:.2f} <span style="font-size:14px">entry/分钟</span></div>
   </div>
@@ -213,6 +272,9 @@ def _draw_progress_chart(jsonl_path: Path, chart_path: Path, total_tasks: int) -
 </div>
 <div class="chart-container">
   <canvas id="pairsChart"></canvas>
+</div>
+<div class="chart-container">
+  <canvas id="entityChart"></canvas>
 </div>
 <div class="footer">最后更新: {now.strftime("%Y-%m-%d %H:%M:%S")} · 页面每 2 分钟自动刷新</div>
 <script>
@@ -340,6 +402,62 @@ new Chart(ctx3, {{
     }}
   }}
 }});
+
+const ctx4 = document.getElementById("entityChart").getContext("2d");
+new Chart(ctx4, {{
+  type: "line",
+  data: {{
+    labels: {json.dumps(labels)},
+    datasets: [
+      {{
+        label: "累计完成 Entity 数",
+        data: {json.dumps(entity_completed_list)},
+        borderColor: "#9c27b0",
+        backgroundColor: "rgba(156,39,176,0.08)",
+        fill: true,
+        yAxisID: "y",
+        tension: 0.2,
+        pointRadius: 2,
+      }},
+      {{
+        label: "Entity 完成比例",
+        data: {json.dumps(entity_ratios)},
+        borderColor: "#e8453c",
+        borderDash: [6, 3],
+        fill: false,
+        yAxisID: "y1",
+        tension: 0.2,
+        pointRadius: 0,
+      }}
+    ]
+  }},
+  options: {{
+    responsive: true,
+    interaction: {{ mode: "index", intersect: false }},
+    plugins: {{
+      title: {{
+        display: true,
+        text: "Entity 级别进度 (total_entities 随 step1 完成动态增长)",
+        font: {{ size: 14 }}
+      }}
+    }},
+    scales: {{
+      x: {{ title: {{ display: true, text: "时间" }} }},
+      y: {{
+        type: "linear",
+        position: "left",
+        title: {{ display: true, text: "累计完成 Entity 数" }},
+      }},
+      y1: {{
+        type: "linear",
+        position: "right",
+        title: {{ display: true, text: "Entity 完成比例" }},
+        min: {entity_ratios[0]}, max: {min(entity_ratios[-1] + 0.1, 1)},
+        grid: {{ drawOnChartArea: false }},
+      }}
+    }}
+  }}
+}});
 </script>
 </body>
 </html>"""
@@ -364,8 +482,9 @@ def _progress_tracker_loop(
 
     def _snapshot():
         now = datetime.datetime.now()
-        completed, verified_pairs = _count_completed(output_dir)
+        completed, verified_pairs, completed_entities, total_entities = _count_completed(output_dir)
         ratio = completed / total_tasks if total_tasks > 0 else 0
+        entity_ratio = completed_entities / total_entities if total_entities > 0 else 0
         elapsed = (now - start_time).total_seconds()
         record = {
             "timestamp": now.isoformat(),
@@ -374,10 +493,13 @@ def _progress_tracker_loop(
             "total": total_tasks,
             "ratio": round(ratio, 4),
             "verified_pairs": verified_pairs,
+            "completed_entities": completed_entities,
+            "total_entities": total_entities,
+            "entity_ratio": round(entity_ratio, 4),
         }
         with open(jsonl_path, "a", encoding="utf-8") as f:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
-        print(f"  [进度] {now.strftime('%H:%M:%S')} — 已完成 {completed}/{total_tasks} ({ratio:.1%}) | 已验证 pairs: {verified_pairs}")
+        print(f"  [进度] {now.strftime('%H:%M:%S')} — entries {completed}/{total_tasks} ({ratio:.1%}) | entities {completed_entities}/{total_entities} ({entity_ratio:.1%}) | 已验证 pairs: {verified_pairs}")
 
     # 初始快照
     _snapshot()
