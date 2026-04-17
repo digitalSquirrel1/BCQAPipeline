@@ -14,6 +14,7 @@ import argparse
 import asyncio
 import csv
 import datetime
+import html as _html
 import json
 import os
 import sys
@@ -116,21 +117,28 @@ def _count_entry_entities(entry_dir: Path) -> tuple[int, int]:
     return completed, total
 
 
-def _count_completed(output_dir: Path) -> tuple[int, int, int, int]:
+def _count_completed(output_dir: Path) -> tuple[int, int, int, int, int]:
     """统计 output_dir 下的:
-      completed_entries, verified_pairs, completed_entities, total_entities
+      completed_entries, verified_pairs, completed_entities, total_entities, failed_entries
+
+    失败判定: error.json 存在 且 done.marker 不存在（后者优先，兼容重跑成功的情况）。
     """
     completed = 0
+    failed = 0
     verified_pairs = 0
     completed_entities = 0
     total_entities = 0
     if not output_dir.exists():
-        return 0, 0, 0, 0
+        return 0, 0, 0, 0, 0
     for entry_dir in output_dir.iterdir():
         if not entry_dir.is_dir() or entry_dir.name.startswith("_"):
             continue
-        if (entry_dir / "done.marker").exists():
+        done_exists = (entry_dir / "done.marker").exists()
+        err_exists = (entry_dir / "error.json").exists()
+        if done_exists:
             completed += 1
+        elif err_exists:
+            failed += 1
         ce, te = _count_entry_entities(entry_dir)
         completed_entities += ce
         total_entities += te
@@ -141,10 +149,85 @@ def _count_completed(output_dir: Path) -> tuple[int, int, int, int]:
                 verified_pairs += len([l for l in text.splitlines() if l.strip()])
             except Exception:
                 pass
-    return completed, verified_pairs, completed_entities, total_entities
+    return completed, verified_pairs, completed_entities, total_entities, failed
 
 
-def _draw_progress_chart(jsonl_path: Path, chart_path: Path, total_tasks: int) -> None:
+_STEP_PATTERNS = [
+    ("step1", "step1_find_entities"),
+    ("step2", "step2_find_conditions"),
+    ("step3", "step3_generate_question"),
+    ("step4", "step4_verify"),
+]
+
+
+def _infer_failed_step(traceback_str: str, entry_dir: Path) -> str:
+    """从 traceback 推断失败发生的 step；兜底用 step 文件存在性猜测。"""
+    if traceback_str:
+        # 取 traceback 中最后一次出现的 stepN_* 模块名作为失败点
+        last_step = ""
+        for name, pattern in _STEP_PATTERNS:
+            # rfind 支持大小写，但这里文件名都是小写 ASCII
+            if pattern in traceback_str:
+                last_step = name
+        if last_step:
+            return last_step
+    # 兜底: 根据已存在的 step 文件猜
+    if not (entry_dir / "step1_entities.json").exists():
+        return "step1"
+    # 查找最大的 stepN_ii 前缀
+    latest = "step1"
+    for f in entry_dir.iterdir():
+        name = f.name
+        if name.startswith("step4_"):
+            latest = "step4"
+        elif name.startswith("step3_") and latest != "step4":
+            latest = "step3"
+        elif name.startswith("step2_") and latest not in ("step3", "step4"):
+            latest = "step2"
+    return latest
+
+
+def _collect_failures(output_dir: Path) -> list[dict]:
+    """遍历所有 entry 目录，收集失败信息（未完成且有 error.json）。"""
+    failures: list[dict] = []
+    if not output_dir.exists():
+        return failures
+    for entry_dir in sorted(output_dir.iterdir()):
+        if not entry_dir.is_dir() or entry_dir.name.startswith("_"):
+            continue
+        if (entry_dir / "done.marker").exists():
+            continue
+        err_path = entry_dir / "error.json"
+        if not err_path.exists():
+            continue
+        try:
+            data = json.loads(err_path.read_text(encoding="utf-8"))
+        except Exception as e:
+            failures.append({
+                "dir_name": entry_dir.name,
+                "seed_index": -1,
+                "failed_step": "unknown",
+                "error": f"<error.json 解析失败: {e}>",
+                "timestamp": "",
+            })
+            continue
+        failures.append({
+            "dir_name": entry_dir.name,
+            "seed_index": data.get("seed_index", -1),
+            "failed_step": _infer_failed_step(data.get("traceback", ""), entry_dir),
+            "error": (data.get("error") or "").strip(),
+            "timestamp": data.get("timestamp", ""),
+        })
+    failures.sort(key=lambda x: x.get("seed_index", -1))
+    return failures
+
+
+def _draw_progress_chart(
+    jsonl_path: Path,
+    chart_path: Path,
+    total_tasks: int,
+    failures: list[dict] | None = None,
+) -> None:
     """读取 jsonl 记录，生成自包含 HTML 进度页面（Chart.js CDN）。"""
     if not jsonl_path.exists():
         return
@@ -166,6 +249,9 @@ def _draw_progress_chart(jsonl_path: Path, chart_path: Path, total_tasks: int) -
     entity_completed_list = [r.get("completed_entities", 0) for r in records]
     entity_total_list = [r.get("total_entities", 0) for r in records]
     entity_ratios = [r.get("entity_ratio", 0) for r in records]
+    failed_list = [r.get("failed", 0) for r in records]
+    failed_ratios = [r.get("failed_ratio", 0) for r in records]
+    failures = failures or []
 
     # ── 统计信息 ──
     ts_objs = [datetime.datetime.fromisoformat(t) for t in timestamps]
@@ -205,6 +291,53 @@ def _draw_progress_chart(jsonl_path: Path, chart_path: Path, total_tasks: int) -
         for i in range(1, len(completed_list))
     ]
 
+    # ── 失败详情表格 HTML ──
+    _step_color = {
+        "step1": "#ff9800",
+        "step2": "#ff6d01",
+        "step3": "#e8453c",
+        "step4": "#b71c1c",
+        "unknown": "#888",
+    }
+    if failures:
+        _rows = []
+        for f in failures:
+            step = f.get("failed_step", "unknown")
+            color = _step_color.get(step, "#888")
+            ts_short = (f.get("timestamp") or "")[:19].replace("T", " ")
+            err_raw = f.get("error", "") or ""
+            err_first = err_raw.split("\n", 1)[0]
+            err_full = _html.escape(err_raw)
+            err_short = _html.escape(err_first[:180] + ("…" if len(err_first) > 180 else ""))
+            dir_name = _html.escape(f.get("dir_name", ""))
+            _rows.append(
+                f'<tr>'
+                f'<td>{f.get("seed_index", -1)}</td>'
+                f'<td>{dir_name}</td>'
+                f'<td><span class="step-badge" style="background:{color}">{step}</span></td>'
+                f'<td><details><summary>{err_short}</summary>'
+                f'<pre>{err_full}</pre></details></td>'
+                f'<td>{_html.escape(ts_short)}</td>'
+                f'</tr>'
+            )
+        _rows_html = "\n".join(_rows)
+        failures_table_html = (
+            '<div class="chart-container">'
+            f'<h3 style="margin-top:0">失败 Entry 详情（共 {len(failures)} 条）</h3>'
+            '<table class="fail-table">'
+            '<thead><tr>'
+            '<th>seed_index</th><th>目录</th><th>失败步骤</th>'
+            '<th>错误信息（点击展开完整）</th><th>时间</th>'
+            '</tr></thead>'
+            f'<tbody>{_rows_html}</tbody></table></div>'
+        )
+    else:
+        failures_table_html = (
+            '<div class="chart-container">'
+            '<h3 style="margin-top:0">失败 Entry 详情</h3>'
+            '<div style="color:#888">目前没有失败的 entry。</div></div>'
+        )
+
     html = f"""\
 <!DOCTYPE html>
 <html lang="zh">
@@ -223,6 +356,13 @@ def _draw_progress_chart(jsonl_path: Path, chart_path: Path, total_tasks: int) -
   .chart-container {{ background: #fff; border-radius: 8px; padding: 20px; box-shadow: 0 1px 4px rgba(0,0,0,0.08); margin-bottom: 20px; }}
   h2 {{ margin-top: 0; color: #333; }}
   .footer {{ margin-top: 12px; color: #aaa; font-size: 12px; }}
+  table.fail-table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
+  table.fail-table th, table.fail-table td {{ border: 1px solid #eee; padding: 6px 8px; vertical-align: top; text-align: left; }}
+  table.fail-table th {{ background: #fafafa; color: #555; }}
+  table.fail-table tr:nth-child(even) {{ background: #fcfcfd; }}
+  table.fail-table details pre {{ white-space: pre-wrap; word-break: break-word; background: #f7f8fa; padding: 8px; border-radius: 4px; margin-top: 6px; max-height: 320px; overflow: auto; font-size: 12px; }}
+  table.fail-table summary {{ cursor: pointer; }}
+  .step-badge {{ display: inline-block; padding: 2px 8px; border-radius: 10px; color: #fff; font-size: 12px; font-weight: bold; }}
 </style>
 </head>
 <body>
@@ -235,6 +375,14 @@ def _draw_progress_chart(jsonl_path: Path, chart_path: Path, total_tasks: int) -
   <div class="stat-card">
     <div class="label">完成比例</div>
     <div class="value">{ratios[-1]:.1%}</div>
+  </div>
+  <div class="stat-card">
+    <div class="label">已失败 Entry</div>
+    <div class="value" style="color:#e8453c">{failed_list[-1]}</div>
+  </div>
+  <div class="stat-card">
+    <div class="label">失败比例</div>
+    <div class="value" style="color:#e8453c">{failed_ratios[-1]:.1%}</div>
   </div>
   <div class="stat-card">
     <div class="label">已验证 Pairs</div>
@@ -277,6 +425,7 @@ def _draw_progress_chart(jsonl_path: Path, chart_path: Path, total_tasks: int) -
 <div class="chart-container">
   <canvas id="entityChart"></canvas>
 </div>
+{failures_table_html}
 <div class="footer">最后更新: {now.strftime("%Y-%m-%d %H:%M:%S")} · 页面每 2 分钟自动刷新</div>
 <script>
 const ctx = document.getElementById("progressChart").getContext("2d");
@@ -296,10 +445,30 @@ new Chart(ctx, {{
         pointRadius: 2,
       }},
       {{
+        label: "累计失败 Entry 数",
+        data: {json.dumps(failed_list)},
+        borderColor: "#ff6d01",
+        backgroundColor: "rgba(255,109,1,0.15)",
+        fill: true,
+        yAxisID: "y",
+        tension: 0.2,
+        pointRadius: 2,
+      }},
+      {{
         label: "完成比例",
         data: {json.dumps(ratios)},
-        borderColor: "#e8453c",
+        borderColor: "#1a73e8",
         borderDash: [6, 3],
+        fill: false,
+        yAxisID: "y1",
+        tension: 0.2,
+        pointRadius: 0,
+      }},
+      {{
+        label: "失败比例",
+        data: {json.dumps(failed_ratios)},
+        borderColor: "#e8453c",
+        borderDash: [2, 3],
         fill: false,
         yAxisID: "y1",
         tension: 0.2,
@@ -322,13 +491,13 @@ new Chart(ctx, {{
       y: {{
         type: "linear",
         position: "left",
-        title: {{ display: true, text: "累计完成 Entry 数" }},
+        title: {{ display: true, text: "累计 Entry 数 (完成 / 失败)" }},
       }},
       y1: {{
         type: "linear",
         position: "right",
-        title: {{ display: true, text: "完成比例" }},
-        min: {ratios[0]}, max: {min(ratios[-1] + 0.1, 1)},
+        title: {{ display: true, text: "比例" }},
+        min: 0, max: {min(max(ratios[-1], failed_ratios[-1]) + 0.1, 1)},
         grid: {{ drawOnChartArea: false }},
       }}
     }}
@@ -483,16 +652,19 @@ def _progress_tracker_loop(
 
     def _snapshot():
         now = datetime.datetime.now()
-        completed, verified_pairs, completed_entities, total_entities = _count_completed(output_dir)
+        completed, verified_pairs, completed_entities, total_entities, failed = _count_completed(output_dir)
         ratio = completed / total_tasks if total_tasks > 0 else 0
+        failed_ratio = failed / total_tasks if total_tasks > 0 else 0
         entity_ratio = completed_entities / total_entities if total_entities > 0 else 0
         elapsed = (now - start_time).total_seconds()
         record = {
             "timestamp": now.isoformat(),
             "elapsed_seconds": round(elapsed),
             "completed": completed,
+            "failed": failed,
             "total": total_tasks,
             "ratio": round(ratio, 4),
+            "failed_ratio": round(failed_ratio, 4),
             "verified_pairs": verified_pairs,
             "completed_entities": completed_entities,
             "total_entities": total_entities,
@@ -500,7 +672,7 @@ def _progress_tracker_loop(
         }
         with open(jsonl_path, "a", encoding="utf-8") as f:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
-        print(f"  [进度] {now.strftime('%H:%M:%S')} — entries {completed}/{total_tasks} ({ratio:.1%}) | entities {completed_entities}/{total_entities} ({entity_ratio:.1%}) | 已验证 pairs: {verified_pairs}")
+        print(f"  [进度] {now.strftime('%H:%M:%S')} — entries {completed}/{total_tasks} ({ratio:.1%}) | 失败 {failed} ({failed_ratio:.1%}) | entities {completed_entities}/{total_entities} ({entity_ratio:.1%}) | 已验证 pairs: {verified_pairs}")
 
     # 初始快照
     _snapshot()
@@ -509,11 +681,11 @@ def _progress_tracker_loop(
         tick += 1
         _snapshot()
         if tick % ticks_per_chart == 0:
-            _draw_progress_chart(jsonl_path, chart_path, total_tasks)
+            _draw_progress_chart(jsonl_path, chart_path, total_tasks, _collect_failures(output_dir))
 
     # 结束时最终快照 + 画图
     _snapshot()
-    _draw_progress_chart(jsonl_path, chart_path, total_tasks)
+    _draw_progress_chart(jsonl_path, chart_path, total_tasks, _collect_failures(output_dir))
 
 
 def _count_seed_csv_rows(csv_path: Path) -> int:

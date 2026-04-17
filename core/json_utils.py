@@ -100,7 +100,7 @@ def parse_json_safe(raw: str) -> dict | list:
         except json.JSONDecodeError:
             pass
 
-    raise ValueError(f"Cannot parse JSON from LLM output:\n{raw[:500]}")
+    raise ValueError(f"Cannot parse JSON from LLM output:\n{raw[:250]}...{raw[-250:]}")
 
 
 def extract_and_parse(text: str,

@@ -9,3 +9,4 @@ build/
 .idea/
 .vscode/
 *.tmp
+config/running.yaml
