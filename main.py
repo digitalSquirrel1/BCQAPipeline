@@ -25,6 +25,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(_PROJECT_ROOT))
 
 from config.config_loader import load_config
+from core.failure_monitor import FailureMonitor, ToolFailureFatal
 from core.llm_client import LLMClient
 from core.web_tools import WebTools
 from pipeline.orchestrator import run_pipeline
@@ -552,12 +553,18 @@ def main():
         proxy=api_cfg.get("LLM_PROXY"),
     )
 
-    # Initialize web tools
+    # Initialize web tools with failure monitor
     web_cfg = config.get("web_tools_config", {})
+    max_continuous_failure = int(
+        config.get("pipeline_config", {}).get("MAX_TOOL_CONTINUOUS_FAILURE", 20)
+    )
+    failure_monitor = FailureMonitor(max_continuous_failure=max_continuous_failure)
     web_tools = WebTools(
         serper_key=web_cfg.get("SERPER_KEY", ""),
         jina_key=web_cfg.get("JINA_KEY", ""),
+        failure_monitor=failure_monitor,
     )
+    print(f"[Main] Serper/Jina 连续失败阈值: {max_continuous_failure}")
 
     print(f"[Main] Model: {api_cfg.get('LLM_MODEL')}")
     print(f"[Main] Backend: {api_cfg.get('LLM_BACKEND')}")
@@ -593,12 +600,24 @@ def main():
     tracker_thread.start()
 
     # Run pipeline
+    fatal_exc: ToolFailureFatal | None = None
     try:
         asyncio.run(run_pipeline(config, llm, web_tools))
+    except ToolFailureFatal as e:
+        fatal_exc = e
+        # BaseException 子类，这里显式接住：打印致命信息，让 finally 完成清理后再 sys.exit(1)
+        print(f"\n{'='*60}", file=sys.stderr)
+        print(f"[FATAL] 外部工具连续失败，终止整个管线", file=sys.stderr)
+        print(f"[FATAL] 原因: {e}", file=sys.stderr)
+        print(f"[FATAL] 请检查 API Key / 网络连通性 / 外部服务状态", file=sys.stderr)
+        print(f"{'='*60}", file=sys.stderr)
     finally:
         # ── 停止进度追踪 ──
         stop_tracker.set()
         tracker_thread.join(timeout=5)
+
+    if fatal_exc is not None:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
