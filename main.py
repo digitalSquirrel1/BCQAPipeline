@@ -717,20 +717,29 @@ def main():
 
     # Initialize LLM client
     api_cfg = config.get("api_config", {})
+    pipeline_cfg = config.get("pipeline_config", {})
+    max_tool_continuous_failure = int(
+        pipeline_cfg.get("MAX_TOOL_CONTINUOUS_FAILURE", 20)
+    )
+    max_llm_continuous_failure = int(
+        pipeline_cfg.get("MAX_LLM_CONTINUOUS_FAILURE", 30)
+    )
+    failure_monitor = FailureMonitor(
+        max_continuous_failure=max_tool_continuous_failure,
+        per_tool_thresholds={"llm": max_llm_continuous_failure},
+    )
     llm = LLMClient(
         api_key=api_cfg.get("LLM_API_KEY", ""),
         base_url=api_cfg.get("LLM_BASE_URL", ""),
         model=api_cfg.get("LLM_MODEL", "gpt-4o"),
         backend=api_cfg.get("LLM_BACKEND", "openai"),
         proxy=api_cfg.get("LLM_PROXY"),
+        api_max_retries=int(pipeline_cfg.get("LLM_API_MAX_RETRIES", 3)),
+        failure_monitor=failure_monitor,
     )
 
     # Initialize web tools with failure monitor
     web_cfg = config.get("web_tools_config", {})
-    max_continuous_failure = int(
-        config.get("pipeline_config", {}).get("MAX_TOOL_CONTINUOUS_FAILURE", 20)
-    )
-    failure_monitor = FailureMonitor(max_continuous_failure=max_continuous_failure)
     web_tools = WebTools(
         serper_key=web_cfg.get("SERPER_KEY"),
         jina_key=web_cfg.get("JINA_KEY"),
@@ -738,7 +747,9 @@ def main():
         llm_base_url=api_cfg.get("LLM_BASE_URL"),
         failure_monitor=failure_monitor,
     )
-    print(f"[Main] Serper/Jina 连续失败阈值: {max_continuous_failure}")
+    print(f"[Main] Serper/Jina 连续失败阈值: {max_tool_continuous_failure}")
+    print(f"[Main] LLM 连续失败阈值: {max_llm_continuous_failure}")
+    print(f"[Main] LLM API 最大重试次数: {llm.api_max_retries}")
     print(f"[Main] WebTools 模式: {'yibuapi 代理' if web_tools.proxy_mode else '直连'}")
 
     print(f"[Main] Model: {api_cfg.get('LLM_MODEL')}")
@@ -746,7 +757,6 @@ def main():
     print(f"[Main] Base URL: {api_cfg.get('LLM_BASE_URL')}")
 
     # ── 进度追踪配置 ──
-    pipeline_cfg = config.get("pipeline_config", {})
     snapshot_interval = int(pipeline_cfg.get("PROGRESS_SNAPSHOT_INTERVAL", 60))
     chart_interval = int(pipeline_cfg.get("PROGRESS_CHART_INTERVAL", 300))
     assert chart_interval % snapshot_interval == 0, (

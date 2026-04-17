@@ -16,12 +16,19 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 
+import httpx
+
 from config.config_loader import resolve_path
 from pipeline.checkpoint import save_checkpoint, load_checkpoint, append_jsonl
 from pipeline.step1_find_entities import run_step1
 from pipeline.step2_find_conditions import run_step2
 from pipeline.step3_generate_question import run_step3
 from pipeline.step4_verify import run_step4
+
+try:
+    from openai import APIConnectionError, APITimeoutError, InternalServerError, RateLimitError
+except ImportError:  # pragma: no cover
+    APIConnectionError = APITimeoutError = InternalServerError = RateLimitError = tuple()
 
 
 def _sanitize_dirname(text: str, max_len: int = 30) -> str:
@@ -45,6 +52,44 @@ def _load_seed_csv(csv_path: Path) -> list[dict]:
                 "problem_topic": row["problem_topic"],
             })
     return entries
+
+
+def _is_retryable_entry_error(exc: Exception) -> bool:
+    retryable_types = tuple(
+        t for t in (
+            APIConnectionError,
+            APITimeoutError,
+            InternalServerError,
+            RateLimitError,
+            httpx.TimeoutException,
+            httpx.NetworkError,
+            httpx.ProtocolError,
+            httpx.RemoteProtocolError,
+        )
+        if isinstance(t, type)
+    )
+    if retryable_types and isinstance(exc, retryable_types):
+        return True
+
+    name = type(exc).__name__
+    msg = str(exc).lower()
+    if name in {"APIConnectionError", "APITimeoutError", "RateLimitError", "InternalServerError"}:
+        return True
+    return any(
+        token in msg for token in (
+            "connection error",
+            "server disconnected",
+            "timeout",
+            "timed out",
+            "temporarily unavailable",
+            "remoteprotocolerror",
+            "connection reset",
+            "502",
+            "503",
+            "504",
+            "rate limit",
+        )
+    )
 
 
 class PipelineProgress:
@@ -129,79 +174,97 @@ async def process_one_entry(
     if not seed_path.exists():
         save_checkpoint(seed_path, seed_entry)
 
-    try:
-        # Step 1: Find similar entities
-        print(f"\n{'='*60}")
-        print(f"[Entry {idx}] {topic} | answer: {seed_entry['answer'][:50]}")
-        print(f"{'='*60}")
-        entities = await run_step1(seed_entry, task_dir, llm, web_tools, semaphores, config)
+    max_entry_retries = int(config.get("pipeline_config", {}).get("ENTRY_MAX_RETRIES", 2))
+    total_attempts = max_entry_retries + 1
 
-        # Step 2, 3, 4: Process each candidate entity sequentially
-        new_pairs_count = 0
-        verified_path = task_dir / "new_pairs_verified.jsonl"
-        failed_path = task_dir / "new_pairs_failed.jsonl"
+    for attempt in range(1, total_attempts + 1):
+        try:
+            # Step 1: Find similar entities
+            print(f"\n{'='*60}")
+            print(f"[Entry {idx}] {topic} | answer: {seed_entry['answer'][:50]}")
+            print(f"[Entry {idx}] Attempt {attempt}/{total_attempts}")
+            print(f"{'='*60}")
+            entities = await run_step1(seed_entry, task_dir, llm, web_tools, semaphores, config)
 
-        for ent_idx, entity in enumerate(entities):
-            print(f"  [Entry {idx}] Processing entity {ent_idx}/{len(entities)}: {entity['entity']}")
+            # Step 2, 3, 4: Process each candidate entity sequentially
+            new_pairs_count = 0
+            verified_path = task_dir / "new_pairs_verified.jsonl"
+            failed_path = task_dir / "new_pairs_failed.jsonl"
 
-            # Step 2: Find conditions
-            step2_result = await run_step2(
-                seed_entry, entity, ent_idx, task_dir,
-                llm, web_tools, semaphores, config,
-            )
+            for ent_idx, entity in enumerate(entities):
+                print(f"  [Entry {idx}] Processing entity {ent_idx}/{len(entities)}: {entity['entity']}")
 
-            if step2_result is None:
-                continue  # Entity discarded
+                # Step 2: Find conditions
+                step2_result = await run_step2(
+                    seed_entry, entity, ent_idx, task_dir,
+                    llm, web_tools, semaphores, config,
+                )
 
-            # Step 3: Generate new question
-            step3_result = await run_step3(
-                seed_entry, step2_result, ent_idx, task_dir,
-                llm, semaphores, config,
-            )
+                if step2_result is None:
+                    continue  # Entity discarded
 
-            if step3_result is None:
+                # Step 3: Generate new question
+                step3_result = await run_step3(
+                    seed_entry, step2_result, ent_idx, task_dir,
+                    llm, semaphores, config,
+                )
+
+                if step3_result is None:
+                    continue
+
+                # Step 4: Verify generated QA pair
+                step4_result = await run_step4(
+                    step3_result, step2_result, ent_idx, task_dir,
+                    llm, web_tools, semaphores, config,
+                )
+
+                pair_record = {
+                    "problem": step3_result["new_problem"],
+                    "answer": step3_result["new_answer"],
+                    "problem_topic": step3_result.get("problem_topic", topic),
+                    "source_seed_index": idx,
+                    "entity_index": ent_idx,
+                }
+
+                if step4_result["verified"]:
+                    append_jsonl(verified_path, pair_record)
+                    new_pairs_count += 1
+                else:
+                    pair_record["verification_failures"] = [
+                        c for c in step4_result.get("conditions_detail", [])
+                        if not c.get("verified")
+                    ]
+                    append_jsonl(failed_path, pair_record)
+
+            done_marker.write_text(datetime.now().isoformat(), encoding="utf-8")
+            error_path = task_dir / "error.json"
+            if error_path.exists():
+                error_path.unlink()
+            await progress.record_complete(new_pairs_count)
+            return
+
+        except Exception as e:
+            if attempt < total_attempts and _is_retryable_entry_error(e):
+                print(
+                    f"  [Entry {idx}] RETRYABLE FAILURE {attempt}/{total_attempts}: "
+                    f"{type(e).__name__}: {e}"
+                )
+                await asyncio.sleep(min(2 ** attempt, 10))
                 continue
 
-            # Step 4: Verify generated QA pair
-            step4_result = await run_step4(
-                step3_result, step2_result, ent_idx, task_dir,
-                llm, web_tools, semaphores, config,
-            )
-
-            pair_record = {
-                "problem": step3_result["new_problem"],
-                "answer": step3_result["new_answer"],
-                "problem_topic": step3_result.get("problem_topic", topic),
-                "source_seed_index": idx,
-                "entity_index": ent_idx,
+            print(f"  [Entry {idx}] FAILED: {type(e).__name__}: {e}")
+            traceback.print_exc()
+            error_data = {
+                "seed_index": idx,
+                "error": f"{type(e).__name__}: {e}",
+                "traceback": traceback.format_exc(),
+                "timestamp": datetime.now().isoformat(),
+                "attempt": attempt,
+                "max_attempts": total_attempts,
             }
-
-            if step4_result["verified"]:
-                append_jsonl(verified_path, pair_record)
-                new_pairs_count += 1
-            else:
-                pair_record["verification_failures"] = [
-                    c for c in step4_result.get("conditions_detail", [])
-                    if not c.get("verified")
-                ]
-                append_jsonl(failed_path, pair_record)
-
-        # Mark as complete
-        done_marker.write_text(datetime.now().isoformat(), encoding="utf-8")
-        await progress.record_complete(new_pairs_count)
-
-    except Exception as e:
-        print(f"  [Entry {idx}] FAILED: {type(e).__name__}: {e}")
-        traceback.print_exc()
-        # Save error info
-        error_data = {
-            "seed_index": idx,
-            "error": f"{type(e).__name__}: {e}",
-            "traceback": traceback.format_exc(),
-            "timestamp": datetime.now().isoformat(),
-        }
-        save_checkpoint(task_dir / "error.json", error_data)
-        await progress.record_fail(idx)
+            save_checkpoint(task_dir / "error.json", error_data)
+            await progress.record_fail(idx)
+            return
 
 
 async def run_pipeline(config: dict, llm, web_tools) -> dict:

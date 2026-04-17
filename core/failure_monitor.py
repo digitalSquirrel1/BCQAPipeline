@@ -32,12 +32,17 @@ class ToolFailureFatal(BaseException):
 class FailureMonitor:
     """跟踪多个工具的连续失败次数，超过阈值则抛出 ``ToolFailureFatal``。"""
 
-    def __init__(self, max_continuous_failure: int):
+    def __init__(
+        self,
+        max_continuous_failure: int,
+        per_tool_thresholds: dict[str, int] | None = None,
+    ):
         if max_continuous_failure <= 0:
             raise ValueError(
                 f"MAX_TOOL_CONTINUOUS_FAILURE 必须 > 0，当前值: {max_continuous_failure}"
             )
         self._max = max_continuous_failure
+        self._per_tool_thresholds = dict(per_tool_thresholds or {})
         self._counters: dict[str, int] = {}
         self._fatal: bool = False
         self._fatal_reason: str = ""
@@ -46,6 +51,9 @@ class FailureMonitor:
     @property
     def max_continuous_failure(self) -> int:
         return self._max
+
+    def threshold_for(self, tool_name: str) -> int:
+        return self._per_tool_thresholds.get(tool_name, self._max)
 
     def ensure_alive(self) -> None:
         """在发起新调用前检查状态；若已进入致命状态则立即抛异常。"""
@@ -64,10 +72,11 @@ class FailureMonitor:
         with self._lock:
             n = self._counters.get(tool_name, 0) + 1
             self._counters[tool_name] = n
-            if n >= self._max:
+            threshold = self.threshold_for(tool_name)
+            if n >= threshold:
                 self._fatal = True
                 self._fatal_reason = (
                     f"{tool_name} 连续失败 {n} 次 "
-                    f"(>= MAX_TOOL_CONTINUOUS_FAILURE={self._max})"
+                    f"(>= threshold={threshold})"
                 )
                 raise ToolFailureFatal(self._fatal_reason)
