@@ -18,6 +18,7 @@ from pathlib import Path
 from config.config_loader import get_prompt
 from core.agent_loop import run_agent_loop, make_search_tool, make_visit_tool, ToolDef
 from core.json_utils import extract_and_parse
+from core.parse_retry import parse_with_retry, make_messages_regenerate_fn
 from pipeline.checkpoint import save_checkpoint, load_checkpoint
 
 
@@ -89,7 +90,7 @@ async def run_step4(
     context_limit = pipeline_cfg.get("CONTEXT_TOKEN_LIMIT", 800_000)
 
     # Run agent loop
-    final_response, _ = await run_agent_loop(
+    final_response, messages = await run_agent_loop(
         system_prompt=system_prompt,
         user_prompt=user_prompt,
         tools=tools,
@@ -102,10 +103,22 @@ async def run_step4(
         step_label=f"Step4 #{step3_result.get('seed_index')}.{entity_idx:02d}",
     )
 
-    # Parse result
-    result = extract_and_parse(final_response)
-    if not isinstance(result, dict):
-        raise ValueError(f"Step4 expected dict, got {type(result)}")
+    def _parse_step4(text: str) -> dict:
+        parsed = extract_and_parse(text)
+        if not isinstance(parsed, dict):
+            raise ValueError(f"Step4 expected dict, got {type(parsed)}")
+        return parsed
+
+    max_parse_retries = pipeline_cfg.get("LLM_PARSE_MAX_RETRIES", 3)
+    regenerate = make_messages_regenerate_fn(
+        messages, llm, semaphores["llm"],
+        temperature=0.3, max_tokens=16384,
+    )
+    result = await parse_with_retry(
+        final_response, _parse_step4, regenerate,
+        max_retries=max_parse_retries,
+        step_label=f"Step4 #{step3_result.get('seed_index')}.{entity_idx:02d}",
+    )
 
     # Normalize fields
     conditions_detail = result.get("conditions_detail", [])

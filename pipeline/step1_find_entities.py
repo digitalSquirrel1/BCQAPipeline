@@ -16,6 +16,7 @@ from pathlib import Path
 from config.config_loader import get_prompt
 from core.agent_loop import run_agent_loop, make_search_tool, make_visit_tool, ToolDef
 from core.json_utils import extract_and_parse
+from core.parse_retry import parse_with_retry, make_messages_regenerate_fn
 from pipeline.checkpoint import save_checkpoint, load_checkpoint
 
 
@@ -77,7 +78,7 @@ async def run_step1(
     context_limit = pipeline_cfg.get("CONTEXT_TOKEN_LIMIT", 800_000)
 
     # Run agent loop
-    final_response, _ = await run_agent_loop(
+    final_response, messages = await run_agent_loop(
         system_prompt=system_prompt,
         user_prompt=user_prompt,
         tools=tools,
@@ -90,23 +91,32 @@ async def run_step1(
         step_label=f"Step1 #{seed_entry['index']}",
     )
 
-    # Parse result
-    result = extract_and_parse(final_response)
+    def _parse_step1(text: str) -> list[dict]:
+        result = extract_and_parse(text)
+        # Normalize: could be a list directly or {"entities": [...]}
+        if isinstance(result, dict) and "entities" in result:
+            ents = result["entities"]
+        elif isinstance(result, list):
+            ents = result
+        else:
+            raise ValueError(f"Unexpected Step1 output format: {type(result)}")
+        if not ents:
+            raise ValueError("Step1 returned empty entity list")
+        for ent in ents:
+            if not ent.get("entity"):
+                raise ValueError(f"Step1 entity missing 'entity' field: {ent}")
+        return ents
 
-    # Normalize: could be a list directly or {"entities": [...]}
-    if isinstance(result, dict) and "entities" in result:
-        entities = result["entities"]
-    elif isinstance(result, list):
-        entities = result
-    else:
-        raise ValueError(f"Unexpected Step1 output format: {type(result)}")
-
-    # Validate
-    if not entities:
-        raise ValueError("Step1 returned empty entity list")
-    for ent in entities:
-        if not ent.get("entity"):
-            raise ValueError(f"Step1 entity missing 'entity' field: {ent}")
+    max_parse_retries = pipeline_cfg.get("LLM_PARSE_MAX_RETRIES", 3)
+    regenerate = make_messages_regenerate_fn(
+        messages, llm, semaphores["llm"],
+        temperature=0.3, max_tokens=16384,
+    )
+    entities = await parse_with_retry(
+        final_response, _parse_step1, regenerate,
+        max_retries=max_parse_retries,
+        step_label=f"Step1 #{seed_entry['index']}",
+    )
 
     # Cap at max
     entities = entities[:max_entities]
