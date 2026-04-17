@@ -20,8 +20,10 @@ pipeline_config:
   STEP2_MAX_TURNS: 12            # Step2 Agent 最大交互轮次
   STEP4_MAX_TURNS: 10            # Step4 校验 Agent 最大交互轮次
   STEP1_MAX_ENTITIES: 10         # 每条种子最多找多少相似实体
-  STEP2_CONDITION_THRESHOLD: 0.8 # 条件匹配率阈值（>=80%算有效）
+  STEP2_CONDITION_THRESHOLD: 0.7 # 条件匹配率阈值（>=80%算有效）
   CONTEXT_TOKEN_LIMIT: 256000    # Agent 上下文压缩阈值（字符数/2 估算 token）
+  PROGRESS_SNAPSHOT_INTERVAL: 60  # 进度追踪：每隔多少秒记录一行到 jsonl（默认 60s）
+  PROGRESS_CHART_INTERVAL: 300    # 进度追踪：每隔多少秒更新 HTML 图表（默认 300s）
 
 prompt_config:
   STEP1_SYSTEM: "prompts/step1_system.md"

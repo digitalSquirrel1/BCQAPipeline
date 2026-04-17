@@ -12,7 +12,12 @@ Usage:
 
 import argparse
 import asyncio
+import csv
+import datetime
+import json
+import os
 import sys
+import threading
 from pathlib import Path
 
 # Ensure project root is on sys.path for imports
@@ -67,6 +72,338 @@ def _apply_overrides(config: dict, args: argparse.Namespace) -> dict:
     return config
 
 
+# ─── 进度追踪 ─────────────────────────────────────────────────────────────────
+
+def _count_completed(output_dir: Path) -> tuple[int, int]:
+    """统计 output_dir 下已完成的 entry 数量和已验证的 pair 数量。"""
+    completed = 0
+    verified_pairs = 0
+    if not output_dir.exists():
+        return 0, 0
+    for entry_dir in output_dir.iterdir():
+        if not entry_dir.is_dir() or entry_dir.name.startswith("_"):
+            continue
+        if (entry_dir / "done.marker").exists():
+            completed += 1
+        verified_path = entry_dir / "new_pairs_verified.jsonl"
+        if verified_path.exists():
+            try:
+                text = verified_path.read_text(encoding="utf-8").strip()
+                verified_pairs += len([l for l in text.splitlines() if l.strip()])
+            except Exception:
+                pass
+    return completed, verified_pairs
+
+
+def _draw_progress_chart(jsonl_path: Path, chart_path: Path, total_tasks: int) -> None:
+    """读取 jsonl 记录，生成自包含 HTML 进度页面（Chart.js CDN）。"""
+    if not jsonl_path.exists():
+        return
+
+    records = []
+    with open(jsonl_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                records.append(json.loads(line))
+
+    if len(records) < 2:
+        return
+
+    timestamps = [r["timestamp"] for r in records]
+    completed_list = [r["completed"] for r in records]
+    ratios = [r["ratio"] for r in records]
+    verified_list = [r.get("verified_pairs", 0) for r in records]
+
+    # ── 统计信息 ──
+    ts_objs = [datetime.datetime.fromisoformat(t) for t in timestamps]
+    now = ts_objs[-1]
+    total_elapsed_min = (now - ts_objs[0]).total_seconds() / 60
+
+    # 近 20min 平均速度
+    window_start = now - datetime.timedelta(minutes=20)
+    window = [(t, c) for t, c in zip(ts_objs, completed_list) if t >= window_start]
+    if len(window) >= 2:
+        delta_tasks = window[-1][1] - window[0][1]
+        delta_min = (window[-1][0] - window[0][0]).total_seconds() / 60
+        avg_speed_20m = delta_tasks / delta_min if delta_min > 0 else 0
+    else:
+        avg_speed_20m = 0
+
+    # 全程平均速度
+    if total_elapsed_min > 0 and completed_list[-1] > completed_list[0]:
+        avg_speed_all = (completed_list[-1] - completed_list[0]) / total_elapsed_min
+    else:
+        avg_speed_all = 0
+
+    # 预计剩余时间
+    remaining = total_tasks - completed_list[-1]
+    if avg_speed_20m > 0:
+        eta_min = remaining / avg_speed_20m
+        eta_str = f"{int(eta_min // 60)}h {int(eta_min % 60)}m" if eta_min >= 60 else f"{int(eta_min)}m"
+    else:
+        eta_str = "N/A"
+
+    # 短格式时间标签
+    labels = [datetime.datetime.fromisoformat(t).strftime("%H:%M") for t in timestamps]
+
+    # 每个采样间隔内完成的任务数（瞬时速度）
+    speed_list = [0] + [
+        max(completed_list[i] - completed_list[i - 1], 0)
+        for i in range(1, len(completed_list))
+    ]
+
+    html = f"""\
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="refresh" content="120">
+<title>进度追踪 — BrowseComp Pipeline</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+<style>
+  body {{ font-family: "Microsoft YaHei", "SimHei", sans-serif; margin: 20px; background: #f7f8fa; }}
+  .stats {{ display: flex; gap: 24px; flex-wrap: wrap; margin-bottom: 20px; }}
+  .stat-card {{ background: #fff; border-radius: 8px; padding: 16px 24px; box-shadow: 0 1px 4px rgba(0,0,0,0.08); min-width: 160px; }}
+  .stat-card .label {{ color: #888; font-size: 13px; margin-bottom: 4px; }}
+  .stat-card .value {{ font-size: 24px; font-weight: bold; color: #333; }}
+  .stat-card .value.highlight {{ color: #1a73e8; }}
+  .chart-container {{ background: #fff; border-radius: 8px; padding: 20px; box-shadow: 0 1px 4px rgba(0,0,0,0.08); margin-bottom: 20px; }}
+  h2 {{ margin-top: 0; color: #333; }}
+  .footer {{ margin-top: 12px; color: #aaa; font-size: 12px; }}
+</style>
+</head>
+<body>
+<h2>进度追踪 — BrowseComp Data Pipeline</h2>
+<div class="stats">
+  <div class="stat-card">
+    <div class="label">已完成 / 总数</div>
+    <div class="value highlight">{completed_list[-1]} / {total_tasks}</div>
+  </div>
+  <div class="stat-card">
+    <div class="label">完成比例</div>
+    <div class="value">{ratios[-1]:.1%}</div>
+  </div>
+  <div class="stat-card">
+    <div class="label">已验证 Pairs</div>
+    <div class="value highlight">{verified_list[-1]}</div>
+  </div>
+  <div class="stat-card">
+    <div class="label">近 20min 平均速度</div>
+    <div class="value">{avg_speed_20m:.2f} <span style="font-size:14px">entry/分钟</span></div>
+  </div>
+  <div class="stat-card">
+    <div class="label">全程平均速度</div>
+    <div class="value">{avg_speed_all:.2f} <span style="font-size:14px">entry/分钟</span></div>
+  </div>
+  <div class="stat-card">
+    <div class="label">已运行</div>
+    <div class="value">{int(total_elapsed_min // 60)}h {int(total_elapsed_min % 60)}m</div>
+  </div>
+  <div class="stat-card">
+    <div class="label">预计剩余 (按近20min速度)</div>
+    <div class="value">{eta_str}</div>
+  </div>
+</div>
+<div class="chart-container">
+  <canvas id="progressChart"></canvas>
+</div>
+<div class="chart-container">
+  <canvas id="speedChart"></canvas>
+</div>
+<div class="chart-container">
+  <canvas id="pairsChart"></canvas>
+</div>
+<div class="footer">最后更新: {now.strftime("%Y-%m-%d %H:%M:%S")} · 页面每 2 分钟自动刷新</div>
+<script>
+const ctx = document.getElementById("progressChart").getContext("2d");
+new Chart(ctx, {{
+  type: "line",
+  data: {{
+    labels: {json.dumps(labels)},
+    datasets: [
+      {{
+        label: "累计完成 Entry 数",
+        data: {json.dumps(completed_list)},
+        borderColor: "#1a73e8",
+        backgroundColor: "rgba(26,115,232,0.08)",
+        fill: true,
+        yAxisID: "y",
+        tension: 0.2,
+        pointRadius: 2,
+      }},
+      {{
+        label: "完成比例",
+        data: {json.dumps(ratios)},
+        borderColor: "#e8453c",
+        borderDash: [6, 3],
+        fill: false,
+        yAxisID: "y1",
+        tension: 0.2,
+        pointRadius: 0,
+      }}
+    ]
+  }},
+  options: {{
+    responsive: true,
+    interaction: {{ mode: "index", intersect: false }},
+    plugins: {{
+      title: {{
+        display: true,
+        text: "近20min平均速度: {avg_speed_20m:.2f} entry/分钟",
+        font: {{ size: 14 }}
+      }}
+    }},
+    scales: {{
+      x: {{ title: {{ display: true, text: "时间" }} }},
+      y: {{
+        type: "linear",
+        position: "left",
+        title: {{ display: true, text: "累计完成 Entry 数" }},
+      }},
+      y1: {{
+        type: "linear",
+        position: "right",
+        title: {{ display: true, text: "完成比例" }},
+        min: {ratios[0]}, max: {min(ratios[-1] + 0.1, 1)},
+        grid: {{ drawOnChartArea: false }},
+      }}
+    }}
+  }}
+}});
+
+const ctx2 = document.getElementById("speedChart").getContext("2d");
+new Chart(ctx2, {{
+  type: "bar",
+  data: {{
+    labels: {json.dumps(labels)},
+    datasets: [{{
+      label: "每采样间隔完成 Entry 数",
+      data: {json.dumps(speed_list)},
+      backgroundColor: "rgba(52,168,83,0.5)",
+      borderColor: "#34a853",
+      borderWidth: 1,
+    }}]
+  }},
+  options: {{
+    responsive: true,
+    interaction: {{ mode: "index", intersect: false }},
+    plugins: {{
+      title: {{
+        display: true,
+        text: "瞬时速度（每采样间隔完成的 Entry 数）",
+        font: {{ size: 14 }}
+      }}
+    }},
+    scales: {{
+      x: {{ title: {{ display: true, text: "时间" }} }},
+      y: {{
+        type: "linear",
+        title: {{ display: true, text: "完成 Entry 数" }},
+        beginAtZero: true,
+      }}
+    }}
+  }}
+}});
+
+const ctx3 = document.getElementById("pairsChart").getContext("2d");
+new Chart(ctx3, {{
+  type: "line",
+  data: {{
+    labels: {json.dumps(labels)},
+    datasets: [{{
+      label: "累计已验证 Pairs",
+      data: {json.dumps(verified_list)},
+      borderColor: "#ff6d01",
+      backgroundColor: "rgba(255,109,1,0.08)",
+      fill: true,
+      tension: 0.2,
+      pointRadius: 2,
+    }}]
+  }},
+  options: {{
+    responsive: true,
+    plugins: {{
+      title: {{
+        display: true,
+        text: "已验证 QA Pairs 累计数量",
+        font: {{ size: 14 }}
+      }}
+    }},
+    scales: {{
+      x: {{ title: {{ display: true, text: "时间" }} }},
+      y: {{
+        type: "linear",
+        title: {{ display: true, text: "已验证 Pairs" }},
+        beginAtZero: true,
+      }}
+    }}
+  }}
+}});
+</script>
+</body>
+</html>"""
+
+    chart_path.write_text(html, encoding="utf-8")
+    print(f"  [进度] 图表已保存: {chart_path}")
+
+
+def _progress_tracker_loop(
+    output_dir: Path,
+    total_tasks: int,
+    stop_event: threading.Event,
+    snapshot_interval: int,
+    chart_interval: int,
+) -> None:
+    """进度追踪守护线程：定时记录进度到 jsonl，定时画图。"""
+    jsonl_path = output_dir / "_progress_tracker.jsonl"
+    chart_path = output_dir / "_progress_chart.html"
+    start_time = datetime.datetime.now()
+    ticks_per_chart = chart_interval // snapshot_interval
+    tick = 0
+
+    def _snapshot():
+        now = datetime.datetime.now()
+        completed, verified_pairs = _count_completed(output_dir)
+        ratio = completed / total_tasks if total_tasks > 0 else 0
+        elapsed = (now - start_time).total_seconds()
+        record = {
+            "timestamp": now.isoformat(),
+            "elapsed_seconds": round(elapsed),
+            "completed": completed,
+            "total": total_tasks,
+            "ratio": round(ratio, 4),
+            "verified_pairs": verified_pairs,
+        }
+        with open(jsonl_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        print(f"  [进度] {now.strftime('%H:%M:%S')} — 已完成 {completed}/{total_tasks} ({ratio:.1%}) | 已验证 pairs: {verified_pairs}")
+
+    # 初始快照
+    _snapshot()
+
+    while not stop_event.wait(snapshot_interval):
+        tick += 1
+        _snapshot()
+        if tick % ticks_per_chart == 0:
+            _draw_progress_chart(jsonl_path, chart_path, total_tasks)
+
+    # 结束时最终快照 + 画图
+    _snapshot()
+    _draw_progress_chart(jsonl_path, chart_path, total_tasks)
+
+
+def _count_seed_csv_rows(csv_path: Path) -> int:
+    """快速计算 seed CSV 的行数（不含表头）。"""
+    count = 0
+    with open(csv_path, encoding="utf-8") as f:
+        reader = csv.reader(f)
+        next(reader, None)  # skip header
+        for _ in reader:
+            count += 1
+    return count
+
+
 def main():
     # Windows UTF-8 support
     if sys.platform == "win32":
@@ -77,7 +414,6 @@ def main():
     args = parser.parse_args()
 
     # Set config path via env if provided
-    import os
     if args.config:
         os.environ["BC_PIPELINE_CONFIG_PATH"] = args.config
 
@@ -105,8 +441,42 @@ def main():
     print(f"[Main] Backend: {api_cfg.get('LLM_BACKEND')}")
     print(f"[Main] Base URL: {api_cfg.get('LLM_BASE_URL')}")
 
+    # ── 进度追踪配置 ──
+    pipeline_cfg = config.get("pipeline_config", {})
+    snapshot_interval = int(pipeline_cfg.get("PROGRESS_SNAPSHOT_INTERVAL", 60))
+    chart_interval = int(pipeline_cfg.get("PROGRESS_CHART_INTERVAL", 300))
+    assert chart_interval % snapshot_interval == 0, (
+        f"PROGRESS_CHART_INTERVAL({chart_interval}) 必须能被 "
+        f"PROGRESS_SNAPSHOT_INTERVAL({snapshot_interval}) 整除"
+    )
+
+    # 计算总任务数 & 输出目录
+    from config.config_loader import resolve_path
+    seed_csv_path = resolve_path(pipeline_cfg["SEED_CSV"])
+    total_tasks = _count_seed_csv_rows(seed_csv_path)
+    output_dir = resolve_path(pipeline_cfg["OUTPUT_DIR"])
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    print(f"[Main] 进度追踪: 快照间隔 {snapshot_interval}s, 图表间隔 {chart_interval}s")
+    print(f"[Main] 总任务数: {total_tasks}")
+
+    # ── 启动进度追踪线程 ──
+    stop_tracker = threading.Event()
+    tracker_thread = threading.Thread(
+        target=_progress_tracker_loop,
+        args=(output_dir, total_tasks, stop_tracker,
+              snapshot_interval, chart_interval),
+        daemon=True,
+    )
+    tracker_thread.start()
+
     # Run pipeline
-    asyncio.run(run_pipeline(config, llm, web_tools))
+    try:
+        asyncio.run(run_pipeline(config, llm, web_tools))
+    finally:
+        # ── 停止进度追踪 ──
+        stop_tracker.set()
+        tracker_thread.join(timeout=5)
 
 
 if __name__ == "__main__":
