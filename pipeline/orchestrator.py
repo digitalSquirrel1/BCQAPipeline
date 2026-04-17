@@ -20,6 +20,7 @@ from pipeline.checkpoint import save_checkpoint, load_checkpoint, append_jsonl
 from pipeline.step1_find_entities import run_step1
 from pipeline.step2_find_conditions import run_step2
 from pipeline.step3_generate_question import run_step3
+from pipeline.step4_verify import run_step4
 
 
 def _sanitize_dirname(text: str, max_len: int = 30) -> str:
@@ -134,9 +135,10 @@ async def process_one_entry(
         print(f"{'='*60}")
         entities = await run_step1(seed_entry, task_dir, llm, web_tools, semaphores, config)
 
-        # Step 2 & 3: Process each candidate entity sequentially
+        # Step 2, 3, 4: Process each candidate entity sequentially
         new_pairs_count = 0
-        new_pairs_path = task_dir / "new_pairs.jsonl"
+        verified_path = task_dir / "new_pairs_verified.jsonl"
+        failed_path = task_dir / "new_pairs_failed.jsonl"
 
         for ent_idx, entity in enumerate(entities):
             print(f"  [Entry {idx}] Processing entity {ent_idx}/{len(entities)}: {entity['entity']}")
@@ -156,17 +158,32 @@ async def process_one_entry(
                 llm, semaphores, config,
             )
 
-            if step3_result is not None:
-                # Write to new_pairs.jsonl immediately
-                pair_record = {
-                    "problem": step3_result["new_problem"],
-                    "answer": step3_result["new_answer"],
-                    "problem_topic": step3_result.get("problem_topic", topic),
-                    "source_seed_index": idx,
-                    "entity_index": ent_idx,
-                }
-                append_jsonl(new_pairs_path, pair_record)
+            if step3_result is None:
+                continue
+
+            # Step 4: Verify generated QA pair
+            step4_result = await run_step4(
+                step3_result, step2_result, ent_idx, task_dir,
+                llm, web_tools, semaphores, config,
+            )
+
+            pair_record = {
+                "problem": step3_result["new_problem"],
+                "answer": step3_result["new_answer"],
+                "problem_topic": step3_result.get("problem_topic", topic),
+                "source_seed_index": idx,
+                "entity_index": ent_idx,
+            }
+
+            if step4_result["verified"]:
+                append_jsonl(verified_path, pair_record)
                 new_pairs_count += 1
+            else:
+                pair_record["verification_failures"] = [
+                    c for c in step4_result.get("conditions_detail", [])
+                    if not c.get("verified")
+                ]
+                append_jsonl(failed_path, pair_record)
 
         # Mark as complete
         done_marker.write_text(datetime.now().isoformat(), encoding="utf-8")
@@ -234,18 +251,30 @@ async def run_pipeline(config: dict, llm, web_tools) -> dict:
     # Save final progress
     await progress.save()
 
-    # Aggregate all new_pairs.jsonl into one file
-    all_pairs_path = output_dir / "all_new_pairs.jsonl"
-    total_pairs = 0
-    with open(all_pairs_path, "w", encoding="utf-8") as out:
+    # Aggregate verified and failed pairs into global files
+    all_verified_path = output_dir / "all_new_pairs_verified.jsonl"
+    all_failed_path = output_dir / "all_new_pairs_failed.jsonl"
+    total_verified = 0
+    total_failed = 0
+
+    with open(all_verified_path, "w", encoding="utf-8") as v_out, \
+         open(all_failed_path, "w", encoding="utf-8") as f_out:
         for entry in entries:
             dir_name = f"{entry['index']:04d}_{_sanitize_dirname(entry['problem_topic'])}"
-            pairs_file = output_dir / dir_name / "new_pairs.jsonl"
-            if pairs_file.exists():
-                for line in pairs_file.read_text(encoding="utf-8").strip().splitlines():
-                    if line.strip():
-                        out.write(line.strip() + "\n")
-                        total_pairs += 1
+            entry_dir = output_dir / dir_name
+
+            for src, dst, counter_name in [
+                (entry_dir / "new_pairs_verified.jsonl", v_out, "verified"),
+                (entry_dir / "new_pairs_failed.jsonl", f_out, "failed"),
+            ]:
+                if src.exists():
+                    for line in src.read_text(encoding="utf-8").strip().splitlines():
+                        if line.strip():
+                            dst.write(line.strip() + "\n")
+                            if counter_name == "verified":
+                                total_verified += 1
+                            else:
+                                total_failed += 1
 
     print(f"\n{'='*60}")
     print(f"[Pipeline] COMPLETE")
@@ -253,8 +282,10 @@ async def run_pipeline(config: dict, llm, web_tools) -> dict:
     print(f"  Completed: {progress.completed}")
     print(f"  Skipped: {progress.skipped}")
     print(f"  Failed: {progress.failed}")
-    print(f"  Total new pairs: {total_pairs}")
-    print(f"  Aggregated output: {all_pairs_path}")
+    print(f"  Verified pairs: {total_verified}")
+    print(f"  Failed pairs: {total_failed}")
+    print(f"  Aggregated verified: {all_verified_path}")
+    print(f"  Aggregated failed: {all_failed_path}")
     print(f"{'='*60}")
 
     return {
@@ -262,5 +293,6 @@ async def run_pipeline(config: dict, llm, web_tools) -> dict:
         "completed": progress.completed,
         "skipped": progress.skipped,
         "failed": progress.failed,
-        "total_new_pairs": total_pairs,
+        "verified_pairs": total_verified,
+        "failed_pairs": total_failed,
     }

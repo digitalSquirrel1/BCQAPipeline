@@ -5,6 +5,7 @@ Synthesize browsecomp-like QA pairs by entity substitution + condition migration
 - Step 1: Find similar entities for each seed answer
 - Step 2: Find corresponding conditions for each candidate entity
 - Step 3: Generate new browsecomp-style question
+- Step 4: Verify generated QA pair via cross-source fact-checking
 
 ## Development Rules
 
@@ -13,7 +14,7 @@ Synthesize browsecomp-like QA pairs by entity substitution + condition migration
 3. **Explicit error handling**: Raise errors and abort. No silent degradation or error suppression unless explicitly stated otherwise.
 4. **Relative path resolution**: All relative paths are resolved relative to `bc_data_pipeline/` (the project root, i.e., `Path(__file__).resolve().parent` from any top-level script).
 5. **JSON output markers**: When prompting models to output JSON, use `<<<JSON_START>>>` and `<<<JSON_END>>>` markers.
-6. **Commit messages**: Commit only when the user asking. Don't commit automatically. (1) Commit messages must be detailed and informative. New features should describe important implementation details. (2) Write commit messages in Chinese by default.
+6. **Commit messages**: (1) Commit messages must be detailed and informative. New features should describe important implementation details. (2) Write commit messages in Chinese by default.
 7. **Configuration priority**: `config/running.yaml` first, then argparse overrides.
 8. **Incremental writes**: Write each result immediately. Maintain progress checkpoints for resumption.
 
@@ -33,7 +34,8 @@ bc_data_pipeline/
 │   ├── orchestrator.py        # Pipeline coordinator
 │   ├── step1_find_entities.py
 │   ├── step2_find_conditions.py
-│   └── step3_generate_question.py
+│   ├── step3_generate_question.py
+│   └── step4_verify.py
 └── prompts/                   # All prompt templates (.md)
 ```
 

@@ -18,6 +18,7 @@ pipeline_config:
   MAX_VISIT_CONCURRENCY: 10       # Jina Reader 全局并发上限
   STEP1_MAX_TURNS: 10            # Step1 Agent 最大交互轮次
   STEP2_MAX_TURNS: 12            # Step2 Agent 最大交互轮次
+  STEP4_MAX_TURNS: 10            # Step4 校验 Agent 最大交互轮次
   STEP1_MAX_ENTITIES: 10         # 每条种子最多找多少相似实体
   STEP2_CONDITION_THRESHOLD: 0.8 # 条件匹配率阈值（>=80%算有效）
   CONTEXT_TOKEN_LIMIT: 256000    # Agent 上下文压缩阈值（字符数/2 估算 token）
@@ -28,4 +29,6 @@ prompt_config:
   STEP2_SYSTEM: "prompts/step2_system.md"
   STEP2_USER: "prompts/step2_user.md"
   STEP3_GENERATE: "prompts/step3_generate.md"
+  STEP4_SYSTEM: "prompts/step4_system.md"
+  STEP4_USER: "prompts/step4_user.md"
   VISIT_SUMMARIZE: "prompts/visit_summarize.md"

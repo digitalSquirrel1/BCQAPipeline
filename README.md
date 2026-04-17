@@ -50,7 +50,15 @@ Seed CSV (1266 entries)
 └────────────────┬────────────────────────┘
                  │
                  ▼
-           new_pairs.jsonl
+┌─────────────────────────────────────────┐
+│  Step 4: Verify QA Pair                 │
+│  Agent + search/visit tools             │
+│  Cross-source fact-checking per cond.   │
+└────────────────┬────────────────────────┘
+                 │
+          ┌──────┴──────┐
+          ▼             ▼
+  verified.jsonl  failed.jsonl
 ```
 
 ## Project Structure
@@ -71,7 +79,8 @@ bc_data_pipeline/
 │   ├── orchestrator.py        # Pipeline coordinator: CSV loading, concurrency, progress
 │   ├── step1_find_entities.py # Agent: find similar entities for seed answer
 │   ├── step2_find_conditions.py # Agent: verify conditions for each candidate
-│   └── step3_generate_question.py # LLM: compose new BrowseComp-style question
+│   ├── step3_generate_question.py # LLM: compose new BrowseComp-style question
+│   └── step4_verify.py        # Agent: cross-source verification of generated QA
 ├── prompts/                   # Chinese prompt templates for each step
 ├── tests/                     # Connectivity tests (LLM, Serper, Jina)
 └── CLAUDE.md                  # Development rules
@@ -98,9 +107,10 @@ Each seed entry gets a subfolder in `OUTPUT_DIR`:
 - `step1_entities.json` — skip Step 1 if exists
 - `step2_XX.json` — skip entity XX's Step 2 if exists
 - `step3_XX.json` — skip entity XX's Step 3 if exists
+- `step4_XX.json` — skip entity XX's Step 4 if exists
 - `done.marker` — skip entire entry if exists
 
-Writes are atomic (`.tmp` → `os.replace`). New QA pairs are appended to `new_pairs.jsonl` immediately.
+Writes are atomic (`.tmp` → `os.replace`). Verified/failed QA pairs are appended to their respective JSONL files immediately.
 
 ### Visit Tool
 Unlike typical web scraping tools that return raw markdown, this pipeline's `visit` tool takes `(url, question)` and uses an LLM call to summarize only the relevant content — dramatically reducing context size from ~15k chars to ~500 chars per visit.
@@ -110,17 +120,25 @@ Unlike typical web scraping tools that return raw markdown, this pipeline's `vis
 ```
 output/
 ├── 0000_Art/
-│   ├── seed.json              # Original seed entry
-│   ├── step1_entities.json    # Similar entities found
-│   ├── step2_00.json          # Condition matching for entity 0
-│   ├── step3_00.json          # Generated new question for entity 0
-│   ├── new_pairs.jsonl        # Successful new QA pairs
-│   └── done.marker            # Completion marker
-├── pipeline_progress.json     # Global progress stats
-└── all_new_pairs.jsonl        # Aggregated output (written at end)
+│   ├── seed.json                  # Original seed entry
+│   ├── step1_entities.json        # Similar entities found
+│   ├── step2_00.json              # Condition matching for entity 0
+│   ├── step3_00.json              # Generated new question for entity 0
+│   ├── step4_00.json              # Verification result for entity 0
+│   ├── new_pairs_verified.jsonl   # Verified QA pairs
+│   ├── new_pairs_failed.jsonl     # Failed QA pairs (with failure details)
+│   └── done.marker                # Completion marker
+├── pipeline_progress.json         # Global progress stats
+├── all_new_pairs_verified.jsonl   # Aggregated verified output
+└── all_new_pairs_failed.jsonl     # Aggregated failed output
 ```
 
-Each line in `new_pairs.jsonl`:
+Each line in `new_pairs_verified.jsonl`:
 ```json
 {"problem": "...", "answer": "...", "problem_topic": "...", "source_seed_index": 0, "entity_index": 0}
+```
+
+Each line in `new_pairs_failed.jsonl` includes failure details:
+```json
+{"problem": "...", "answer": "...", ..., "verification_failures": [{"condition": "...", "reason": "...", "conflicting_urls": [...]}]}
 ```
