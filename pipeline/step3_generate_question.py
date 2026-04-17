@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 
 from config.config_loader import get_prompt
-from core.json_utils import extract_and_parse
+from core.json_utils import extract_and_parse, extract_json_block, parse_json_safe, JSON_START, JSON_END
 from pipeline.checkpoint import save_checkpoint, load_checkpoint
 
 
@@ -76,10 +76,36 @@ async def run_step3(
             max_tokens=4096,
         )
 
-    # Parse result
-    result = extract_and_parse(response)
-    if not isinstance(result, dict):
-        raise ValueError(f"Step3 expected dict, got {type(result)}")
+    # Parse result — try markers first, then fallbacks
+    result = None
+
+    # Strategy 1: extract between <<<JSON_START>>> / <<<JSON_END>>> markers
+    block = extract_json_block(response)
+    if block is not None:
+        try:
+            result = parse_json_safe(block)
+        except ValueError:
+            pass
+
+    # Strategy 2: try to find JSON anywhere in the response (no markers)
+    if result is None:
+        try:
+            result = parse_json_safe(response)
+        except ValueError:
+            pass
+
+    # Strategy 3: LLM output the question as plain text — wrap it
+    if result is None or not isinstance(result, dict) or not result.get("new_problem"):
+        text = response.strip()
+        if len(text) > 50:
+            print(f"    [Step3] No JSON markers found, using response text as new_problem")
+            result = {
+                "new_problem": text,
+                "new_answer": entity_result["entity"],
+                "problem_topic": seed_entry["problem_topic"],
+            }
+        else:
+            raise ValueError(f"Step3: cannot parse response and text too short:\n{response[:500]}")
 
     new_problem = result.get("new_problem", "")
     new_answer = result.get("new_answer", entity_result["entity"])
