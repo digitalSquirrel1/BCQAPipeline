@@ -560,11 +560,14 @@ def main():
     )
     failure_monitor = FailureMonitor(max_continuous_failure=max_continuous_failure)
     web_tools = WebTools(
-        serper_key=web_cfg.get("SERPER_KEY", ""),
-        jina_key=web_cfg.get("JINA_KEY", ""),
+        serper_key=web_cfg.get("SERPER_KEY"),
+        jina_key=web_cfg.get("JINA_KEY"),
+        llm_api_key=api_cfg.get("LLM_API_KEY"),
+        llm_base_url=api_cfg.get("LLM_BASE_URL"),
         failure_monitor=failure_monitor,
     )
     print(f"[Main] Serper/Jina 连续失败阈值: {max_continuous_failure}")
+    print(f"[Main] WebTools 模式: {'yibuapi 代理' if web_tools.proxy_mode else '直连'}")
 
     print(f"[Main] Model: {api_cfg.get('LLM_MODEL')}")
     print(f"[Main] Backend: {api_cfg.get('LLM_BACKEND')}")

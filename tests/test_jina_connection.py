@@ -1,13 +1,23 @@
 # -*- coding: utf-8 -*-
 """
 Jina Reader connectivity check helper.
+
+同时支持两种模式:
+  - 直连模式: JINA_KEY 非空 → GET https://r.jina.ai/{url}，响应是原始 markdown
+  - yibuapi 代理模式: SERPER_KEY 和 JINA_KEY 同时为空 & LLM_BASE_URL 含
+    'yibuapi.com' → POST {yibuapi_base}/jina_reader/read/,
+    Bearer {LLM_API_KEY}。响应是 JSON, markdown 在 data.content。
 """
 
 import json
 import sys
 from pathlib import Path
+from urllib.parse import urlparse
 
 import requests
+import urllib3
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 _ROOT = Path(__file__).resolve().parent.parent  # bc_data_pipeline/
 sys.path.insert(0, str(_ROOT))
@@ -15,62 +25,120 @@ sys.path.insert(0, str(_ROOT))
 from config.config_loader import load_config
 
 
-def check_jina_connection(url: str = "https://example.com", timeout: int = 20) -> dict:
-    cfg = load_config()
-    web_cfg = cfg.get("web_tools_config", {})
-    api_key = web_cfg.get("JINA_KEY", "")
-    if not api_key:
+_AUTH_HINT_WORDS = ("unauthorized", "payment required", "insufficient")
+
+
+def _check_direct(api_key: str, url: str, timeout: int) -> dict:
+    response = requests.get(
+        f"https://r.jina.ai/{url}",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "X-Return-Format": "markdown",
+        },
+        timeout=timeout,
+        verify=False,
+    )
+    return _interpret_markdown(response.text, response.status_code, mode="direct")
+
+
+def _check_proxy(
+    llm_api_key: str, llm_base_url: str, url: str, timeout: int,
+) -> dict:
+    parsed = urlparse(llm_base_url)
+    proxy_base = f"{parsed.scheme}://{parsed.netloc}"
+    response = requests.post(
+        f"{proxy_base}/jina_reader/read/",
+        headers={
+            "Authorization": f"Bearer {llm_api_key}",
+            "Content-Type": "application/json",
+        },
+        data=json.dumps({"url": url}),
+        timeout=timeout,
+        verify=False,
+    )
+    if response.status_code != 200:
         return {
             "status": "fail",
-            "http_status": None,
-            "summary": "JINA_KEY is empty",
-            "raw_excerpt": "",
+            "mode": "proxy",
+            "http_status": response.status_code,
+            "summary": f"yibuapi jina proxy returned HTTP {response.status_code}",
+            "raw_excerpt": response.text[:500],
         }
+    try:
+        data = response.json()
+    except json.JSONDecodeError:
+        return {
+            "status": "fail",
+            "mode": "proxy",
+            "http_status": response.status_code,
+            "summary": "yibuapi jina proxy returned non-JSON",
+            "raw_excerpt": response.text[:500],
+        }
+    content = (data.get("data") or {}).get("content", "")
+    if not isinstance(content, str):
+        return {
+            "status": "fail",
+            "mode": "proxy",
+            "http_status": response.status_code,
+            "summary": "yibuapi jina proxy: data.content is not a string",
+            "raw_excerpt": response.text[:500],
+        }
+    return _interpret_markdown(content, response.status_code, mode="proxy")
+
+
+def _interpret_markdown(markdown: str, http_status: int, mode: str) -> dict:
+    lowered = markdown.lower()
+    if any(w in lowered for w in _AUTH_HINT_WORDS):
+        return {
+            "status": "fail",
+            "mode": mode,
+            "http_status": http_status,
+            "summary": "Jina response indicates auth/quota issue",
+            "raw_excerpt": markdown[:500],
+        }
+    if len(markdown.strip()) < 100:
+        return {
+            "status": "fail",
+            "mode": mode,
+            "http_status": http_status,
+            "summary": f"Jina content too short ({len(markdown.strip())} chars)",
+            "raw_excerpt": markdown[:500],
+        }
+    return {
+        "status": "ok",
+        "mode": mode,
+        "http_status": http_status,
+        "summary": f"Jina returned {len(markdown)} chars of markdown",
+        "raw_excerpt": markdown[:500],
+    }
+
+
+def check_jina_connection(url: str = "https://example.com", timeout: int = 20) -> dict:
+    cfg = load_config()
+    api_cfg = cfg.get("api_config", {})
+    web_cfg = cfg.get("web_tools_config", {})
+    serper_key = web_cfg.get("SERPER_KEY")
+    jina_key = web_cfg.get("JINA_KEY")
+    llm_api_key = api_cfg.get("LLM_API_KEY", "")
+    llm_base_url = api_cfg.get("LLM_BASE_URL", "")
 
     try:
-        response = requests.get(
-            f"https://r.jina.ai/{url}",
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "X-Return-Format": "markdown",
-            },
-            timeout=timeout,
+        if not serper_key and not jina_key:
+            # 代理模式
+            assert "yibuapi.com" in (llm_base_url or ""), (
+                "SERPER_KEY/JINA_KEY 为空时 LLM_BASE_URL 必须含 yibuapi.com"
+            )
+            assert llm_api_key, "yibuapi 代理模式需要非空 LLM_API_KEY"
+            return _check_proxy(llm_api_key, llm_base_url, url, timeout)
+        # 直连模式
+        assert serper_key and jina_key, (
+            "直连模式要求 SERPER_KEY 和 JINA_KEY 同时非空"
         )
-        raw = response.text
-        lowered = raw.lower()
-        if response.status_code != 200:
-            return {
-                "status": "fail",
-                "http_status": response.status_code,
-                "summary": f"Jina returned HTTP {response.status_code}",
-                "raw_excerpt": raw[:500],
-            }
-
-        if any(word in lowered for word in ("quota", "unauthorized", "payment required", "invalid", "insufficient")):
-            return {
-                "status": "fail",
-                "http_status": response.status_code,
-                "summary": "Jina response indicates auth/quota issue",
-                "raw_excerpt": raw[:500],
-            }
-
-        if len(raw.strip()) < 100:
-            return {
-                "status": "fail",
-                "http_status": response.status_code,
-                "summary": "Jina response body too short",
-                "raw_excerpt": raw[:500],
-            }
-
-        return {
-            "status": "ok",
-            "http_status": response.status_code,
-            "summary": "Jina returned markdown content",
-            "raw_excerpt": raw[:500],
-        }
+        return _check_direct(jina_key, url, timeout)
     except Exception as exc:
         return {
             "status": "fail",
+            "mode": "unknown",
             "http_status": None,
             "summary": f"{type(exc).__name__}: {exc}",
             "raw_excerpt": "",
