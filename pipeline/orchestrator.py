@@ -1,0 +1,266 @@
+# -*- coding: utf-8 -*-
+"""
+Pipeline Orchestrator
+=====================
+Loads seed CSV, dispatches per-entry processing with controlled concurrency,
+tracks progress, and aggregates results.
+"""
+
+import asyncio
+import csv
+import json
+import re
+import time
+import traceback
+from datetime import datetime
+from pathlib import Path
+
+from config.config_loader import resolve_path
+from pipeline.checkpoint import save_checkpoint, load_checkpoint, append_jsonl
+from pipeline.step1_find_entities import run_step1
+from pipeline.step2_find_conditions import run_step2
+from pipeline.step3_generate_question import run_step3
+
+
+def _sanitize_dirname(text: str, max_len: int = 30) -> str:
+    """Sanitize text for use as directory name."""
+    s = re.sub(r'[<>:"/\\|?*]', '_', text)
+    s = re.sub(r'\s+', '_', s)
+    s = s.strip('_.')
+    return s[:max_len] if s else "unknown"
+
+
+def _load_seed_csv(csv_path: Path) -> list[dict]:
+    """Load browsecomp seed CSV. Returns list of dicts with index, problem, answer, problem_topic."""
+    entries = []
+    with open(csv_path, encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for idx, row in enumerate(reader):
+            entries.append({
+                "index": idx,
+                "problem": row["problem"],
+                "answer": row["answer"],
+                "problem_topic": row["problem_topic"],
+            })
+    return entries
+
+
+class PipelineProgress:
+    """Thread-safe progress tracker."""
+
+    def __init__(self, total: int, output_dir: Path):
+        self.total = total
+        self.output_dir = output_dir
+        self.completed = 0
+        self.failed = 0
+        self.skipped = 0
+        self.total_new_pairs = 0
+        self.failed_entries: list[int] = []
+        self._lock = asyncio.Lock()
+        self._start_time = time.time()
+
+    async def record_complete(self, new_pairs_count: int = 0):
+        async with self._lock:
+            self.completed += 1
+            self.total_new_pairs += new_pairs_count
+            self._print_progress()
+
+    async def record_skip(self):
+        async with self._lock:
+            self.skipped += 1
+            self._print_progress()
+
+    async def record_fail(self, entry_idx: int):
+        async with self._lock:
+            self.failed += 1
+            self.failed_entries.append(entry_idx)
+            self._print_progress()
+
+    def _print_progress(self):
+        done = self.completed + self.failed + self.skipped
+        elapsed = time.time() - self._start_time
+        h, rem = divmod(int(elapsed), 3600)
+        m, s = divmod(rem, 60)
+        print(f"[Progress] {done}/{self.total} entries "
+              f"({self.completed} done, {self.skipped} skipped, {self.failed} failed) | "
+              f"{self.total_new_pairs} new pairs | elapsed {h}h{m:02d}m{s:02d}s")
+
+    async def save(self):
+        """Save progress to JSON file."""
+        data = {
+            "total_entries": self.total,
+            "completed": self.completed,
+            "failed": self.failed,
+            "skipped": self.skipped,
+            "total_new_pairs": self.total_new_pairs,
+            "failed_entries": self.failed_entries,
+            "last_updated": datetime.now().isoformat(),
+        }
+        progress_path = self.output_dir / "pipeline_progress.json"
+        save_checkpoint(progress_path, data)
+
+
+async def process_one_entry(
+    seed_entry: dict,
+    output_dir: Path,
+    llm,
+    web_tools,
+    semaphores: dict[str, asyncio.Semaphore],
+    config: dict,
+    progress: PipelineProgress,
+) -> None:
+    """Process a single browsecomp seed entry through the full pipeline."""
+    idx = seed_entry["index"]
+    topic = seed_entry["problem_topic"]
+    dir_name = f"{idx:04d}_{_sanitize_dirname(topic)}"
+    task_dir = output_dir / dir_name
+    task_dir.mkdir(parents=True, exist_ok=True)
+
+    # Check if already complete
+    done_marker = task_dir / "done.marker"
+    if done_marker.exists():
+        await progress.record_skip()
+        return
+
+    # Save seed data
+    seed_path = task_dir / "seed.json"
+    if not seed_path.exists():
+        save_checkpoint(seed_path, seed_entry)
+
+    try:
+        # Step 1: Find similar entities
+        print(f"\n{'='*60}")
+        print(f"[Entry {idx}] {topic} | answer: {seed_entry['answer'][:50]}")
+        print(f"{'='*60}")
+        entities = await run_step1(seed_entry, task_dir, llm, web_tools, semaphores, config)
+
+        # Step 2 & 3: Process each candidate entity sequentially
+        new_pairs_count = 0
+        new_pairs_path = task_dir / "new_pairs.jsonl"
+
+        for ent_idx, entity in enumerate(entities):
+            print(f"  [Entry {idx}] Processing entity {ent_idx}/{len(entities)}: {entity['entity']}")
+
+            # Step 2: Find conditions
+            step2_result = await run_step2(
+                seed_entry, entity, ent_idx, task_dir,
+                llm, web_tools, semaphores, config,
+            )
+
+            if step2_result is None:
+                continue  # Entity discarded
+
+            # Step 3: Generate new question
+            step3_result = await run_step3(
+                seed_entry, step2_result, ent_idx, task_dir,
+                llm, semaphores, config,
+            )
+
+            if step3_result is not None:
+                # Write to new_pairs.jsonl immediately
+                pair_record = {
+                    "problem": step3_result["new_problem"],
+                    "answer": step3_result["new_answer"],
+                    "problem_topic": step3_result.get("problem_topic", topic),
+                    "source_seed_index": idx,
+                    "entity_index": ent_idx,
+                }
+                append_jsonl(new_pairs_path, pair_record)
+                new_pairs_count += 1
+
+        # Mark as complete
+        done_marker.write_text(datetime.now().isoformat(), encoding="utf-8")
+        await progress.record_complete(new_pairs_count)
+
+    except Exception as e:
+        print(f"  [Entry {idx}] FAILED: {type(e).__name__}: {e}")
+        traceback.print_exc()
+        # Save error info
+        error_data = {
+            "seed_index": idx,
+            "error": f"{type(e).__name__}: {e}",
+            "traceback": traceback.format_exc(),
+            "timestamp": datetime.now().isoformat(),
+        }
+        save_checkpoint(task_dir / "error.json", error_data)
+        await progress.record_fail(idx)
+
+
+async def run_pipeline(config: dict, llm, web_tools) -> dict:
+    """Main pipeline entry point.
+
+    Args:
+        config: Full config dict from running.yaml
+        llm: LLMClient instance
+        web_tools: WebTools instance
+
+    Returns:
+        Summary dict with counts.
+    """
+    pipeline_cfg = config.get("pipeline_config", {})
+
+    # Load seed data
+    seed_csv_path = resolve_path(pipeline_cfg["SEED_CSV"])
+    if not seed_csv_path.exists():
+        raise FileNotFoundError(f"Seed CSV not found: {seed_csv_path}")
+    entries = _load_seed_csv(seed_csv_path)
+    print(f"[Pipeline] Loaded {len(entries)} seed entries from {seed_csv_path}")
+
+    # Prepare output directory
+    output_dir = resolve_path(pipeline_cfg["OUTPUT_DIR"])
+    output_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[Pipeline] Output directory: {output_dir}")
+
+    # Create semaphores
+    semaphores = {
+        "search": asyncio.Semaphore(pipeline_cfg.get("MAX_SEARCH_CONCURRENCY", 20)),
+        "visit": asyncio.Semaphore(pipeline_cfg.get("MAX_VISIT_CONCURRENCY", 8)),
+        "llm": asyncio.Semaphore(pipeline_cfg.get("MAX_LLM_CONCURRENCY", 15)),
+    }
+    entry_semaphore = asyncio.Semaphore(pipeline_cfg.get("MAX_ENTRY_CONCURRENCY", 5))
+
+    # Progress tracker
+    progress = PipelineProgress(len(entries), output_dir)
+
+    # Process entries with concurrency control
+    async def _bounded_process(entry: dict):
+        async with entry_semaphore:
+            await process_one_entry(entry, output_dir, llm, web_tools,
+                                    semaphores, config, progress)
+
+    tasks = [_bounded_process(entry) for entry in entries]
+    await asyncio.gather(*tasks)
+
+    # Save final progress
+    await progress.save()
+
+    # Aggregate all new_pairs.jsonl into one file
+    all_pairs_path = output_dir / "all_new_pairs.jsonl"
+    total_pairs = 0
+    with open(all_pairs_path, "w", encoding="utf-8") as out:
+        for entry in entries:
+            dir_name = f"{entry['index']:04d}_{_sanitize_dirname(entry['problem_topic'])}"
+            pairs_file = output_dir / dir_name / "new_pairs.jsonl"
+            if pairs_file.exists():
+                for line in pairs_file.read_text(encoding="utf-8").strip().splitlines():
+                    if line.strip():
+                        out.write(line.strip() + "\n")
+                        total_pairs += 1
+
+    print(f"\n{'='*60}")
+    print(f"[Pipeline] COMPLETE")
+    print(f"  Total entries: {len(entries)}")
+    print(f"  Completed: {progress.completed}")
+    print(f"  Skipped: {progress.skipped}")
+    print(f"  Failed: {progress.failed}")
+    print(f"  Total new pairs: {total_pairs}")
+    print(f"  Aggregated output: {all_pairs_path}")
+    print(f"{'='*60}")
+
+    return {
+        "total_entries": len(entries),
+        "completed": progress.completed,
+        "skipped": progress.skipped,
+        "failed": progress.failed,
+        "total_new_pairs": total_pairs,
+    }

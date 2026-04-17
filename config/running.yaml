@@ -1,0 +1,31 @@
+api_config:
+  LLM_API_KEY: "sk-SinplzzpZpuKwUoHgYhl7BfSBmKDcqoZROldLupRLQwjuibE"
+  LLM_BASE_URL: "https://yibuapi.com/v1"
+  LLM_MODEL: "gemini-3-flash-preview"
+  LLM_PROXY: null
+  LLM_BACKEND: "openai"          # openai | anthropic
+
+web_tools_config:
+  SERPER_KEY: "36b77e7659c306a2dc35cbd0b7caced8eb21c78f"
+  JINA_KEY: "jina_f656e2067bdb4c1d9cbeccff62e017afkLS7-SrPc1nLb5Gi7SHLirFXv6f4"
+
+pipeline_config:
+  SEED_CSV: "../data/decoded/browse_comp_test_set_decoded.csv"
+  OUTPUT_DIR: "../output"
+  MAX_ENTRY_CONCURRENCY: 5       # 同时处理几条种子数据
+  MAX_SEARCH_CONCURRENCY: 20     # Serper API 全局并发上限
+  MAX_VISIT_CONCURRENCY: 8       # Jina Reader 全局并发上限
+  MAX_LLM_CONCURRENCY: 15        # LLM 调用全局并发上限
+  STEP1_MAX_TURNS: 10            # Step1 Agent 最大交互轮次
+  STEP2_MAX_TURNS: 12            # Step2 Agent 最大交互轮次
+  STEP1_MAX_ENTITIES: 10         # 每条种子最多找多少相似实体
+  STEP2_CONDITION_THRESHOLD: 0.8 # 条件匹配率阈值（>=80%算有效）
+  CONTEXT_TOKEN_LIMIT: 800000    # Agent 上下文压缩阈值（字符数/2 估算 token）
+
+prompt_config:
+  STEP1_SYSTEM: "prompts/step1_system.md"
+  STEP1_USER: "prompts/step1_user.md"
+  STEP2_SYSTEM: "prompts/step2_system.md"
+  STEP2_USER: "prompts/step2_user.md"
+  STEP3_GENERATE: "prompts/step3_generate.md"
+  VISIT_SUMMARIZE: "prompts/visit_summarize.md"
