@@ -36,7 +36,7 @@ class ToolDef:
 # ─── <tool> tag parsing ──────────────────────────────────────────────────────
 
 _TOOL_PATTERN = re.compile(
-    r"<tool>\s*(\{.*?\})\s*</tool>",
+    r"<tool>\s*(\{.+?\})\s*</tool>",
     re.DOTALL,
 )
 
@@ -49,6 +49,95 @@ def _fix_double_braces(s: str) -> str:
     return s
 
 
+def _repair_unescaped_quotes(s: str) -> str:
+    """Fix unescaped double quotes inside JSON string values.
+
+    LLMs often output JSON like:
+        {"queries": ["Ken Walibora "writing stories""]}
+    where the inner quotes should be escaped. This function uses a state
+    machine to detect quotes that appear inside an already-opened string
+    and escapes them with backslash.
+
+    Heuristic: when a `"` is encountered inside a string, if the next
+    non-whitespace character is NOT one of `,`, `}`, `]`, `:` then it
+    is an unescaped internal quote.
+    """
+    result = []
+    i = 0
+    n = len(s)
+    in_string = False
+
+    while i < n:
+        ch = s[i]
+
+        # Handle escape sequences inside strings
+        if ch == '\\' and in_string:
+            result.append(ch)
+            if i + 1 < n:
+                result.append(s[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+
+        if ch == '"':
+            if not in_string:
+                in_string = True
+                result.append(ch)
+            else:
+                # In a string — is this the closing quote or an unescaped inner quote?
+                rest = s[i + 1:].lstrip()
+                if not rest or rest[0] in ',}]:':
+                    # Legitimate string close
+                    in_string = False
+                    result.append(ch)
+                else:
+                    # Unescaped quote inside string value — escape it
+                    result.append('\\')
+                    result.append(ch)
+        else:
+            result.append(ch)
+
+        i += 1
+
+    return ''.join(result)
+
+
+def _try_parse_json(raw: str) -> dict | None:
+    """Try multiple strategies to parse a tool call JSON string.
+
+    Returns parsed dict on success, None on failure.
+    """
+    # Strategy 1: direct parse
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        pass
+
+    # Strategy 2: fix double braces
+    fixed = _fix_double_braces(raw)
+    try:
+        return json.loads(fixed)
+    except json.JSONDecodeError:
+        pass
+
+    # Strategy 3: repair unescaped quotes
+    repaired = _repair_unescaped_quotes(raw)
+    try:
+        return json.loads(repaired)
+    except json.JSONDecodeError:
+        pass
+
+    # Strategy 4: fix double braces + repair quotes
+    repaired2 = _repair_unescaped_quotes(fixed)
+    try:
+        return json.loads(repaired2)
+    except json.JSONDecodeError:
+        pass
+
+    return None
+
+
 def parse_tool_calls(response_text: str) -> list[dict]:
     """Extract all <tool>{...}</tool> blocks from model response.
 
@@ -59,15 +148,10 @@ def parse_tool_calls(response_text: str) -> list[dict]:
     results = []
     for match in _TOOL_PATTERN.finditer(response_text):
         raw = match.group(1)
-        try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError:
-            fixed = _fix_double_braces(raw)
-            try:
-                parsed = json.loads(fixed)
-            except json.JSONDecodeError:
-                print(f"    [Agent] Skipping unparseable tool call: {raw[:200]}")
-                continue
+        parsed = _try_parse_json(raw)
+        if parsed is None:
+            print(f"    [Agent] Skipping unparseable tool call: {raw[:200]}")
+            continue
         if "name" not in parsed:
             print(f"    [Agent] Skipping tool call missing 'name': {raw[:200]}")
             continue
