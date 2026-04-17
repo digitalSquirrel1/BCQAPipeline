@@ -319,6 +319,7 @@ async def run_agent_loop(
     temperature: float = 0.7,
     max_tokens: int = 16384,
     context_token_limit: int = 800_000,
+    step_label: str = "Agent",
 ) -> tuple[str, list[dict]]:
     """Run async multi-turn Agent loop.
 
@@ -349,7 +350,7 @@ async def run_agent_loop(
             if (status == 400
                     and last_msg.get("role") == "user"
                     and "<tool_response" in last_msg.get("content", "")):
-                print(f"    [Agent] LLM 400 error, cleaning tool_response and retrying")
+                print(f"    [{step_label}] LLM 400 error, cleaning tool_response and retrying")
                 messages[-1] = {
                     **last_msg,
                     "content": _TOOL_RESPONSE_RE.sub(
@@ -364,6 +365,7 @@ async def run_agent_loop(
                     )
             else:
                 raise
+        print(f"    [{step_label}] LLM 轮次 {turn + 1}/{max_turns} 完成")
         messages.append({"role": "assistant", "content": response})
 
         # Parse tool calls
@@ -404,5 +406,5 @@ async def run_agent_loop(
         if m["role"] == "assistant":
             last_assistant = m["content"]
             break
-    print(f"    [Agent] Reached max turns ({max_turns}), returning current result")
+    print(f"    [{step_label}] Reached max turns ({max_turns}), returning current result")
     return last_assistant, messages

@@ -75,6 +75,7 @@ async def run_step3(
             temperature=0.7,
             max_tokens=4096,
         )
+    print(f"    [Step3 #{seed_entry['index']}.{entity_idx:02d}] LLM 轮次 1/1 完成")
 
     # Parse result — try markers first, then fallbacks
     result = None

@@ -94,6 +94,7 @@ async def run_step2(
         temperature=0.5,
         max_tokens=16384,
         context_token_limit=context_limit,
+        step_label=f"Step2 #{seed_entry['index']}.{entity_idx:02d}",
     )
 
     # Parse result

@@ -99,6 +99,7 @@ async def run_step4(
         temperature=0.3,
         max_tokens=16384,
         context_token_limit=context_limit,
+        step_label=f"Step4 #{step3_result.get('seed_index')}.{entity_idx:02d}",
     )
 
     # Parse result
