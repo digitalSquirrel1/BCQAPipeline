@@ -43,8 +43,12 @@ class WebTools:
     def search(self, query: str, num: int = 5) -> list[dict]:
         """Search via Serper API. Returns list of {title, link, snippet}.
 
-        Retries up to 3 times with exponential backoff. 3 次重试全部抛异常
-        视为一次 Serper 失败；任一次成功清零连续失败计数。
+        Retries up to 3 times with exponential backoff.
+
+        失败语义（影响 FailureMonitor 连续失败计数）:
+          - 任一次 retry 成功拿到 API 响应（即使 organic 为空）视为整次
+            工具调用成功，清零连续失败计数；不会记录任何失败。
+          - 仅当 3 次 retry 全部抛异常时，记 1 次 serper 失败。
         """
         if self._monitor is not None:
             self._monitor.ensure_alive()
@@ -83,11 +87,11 @@ class WebTools:
         - Split connect/read timeout: connect 10s, read uses `timeout` param.
         - Up to 3 retries with exponential backoff.
 
-        失败语义（影响连续失败计数）:
-          - 200 + 正文 > 100 字符  → 成功（清零计数）
-          - 200 + 正文短           → 成功（视为页面内容空，不是 Jina 故障）
-          - 非 200                 → 失败（Jina 接口返回异常状态码）
-          - 重试全部抛异常         → 失败（网络/超时/SSL 等）
+        失败语义（影响 FailureMonitor 连续失败计数）:
+          - 任一次 retry 拿到 HTTP 响应（不论 status code、不论正文长度）
+            即视为整次工具调用成功，清零连续失败计数；返回值仍按
+            "200 + 正文 > 100 字符" 的规则给出内容或 None。
+          - 仅当所有 retry 都抛异常（网络/超时/SSL 等）才记 1 次 jina 失败。
         """
         if self._monitor is not None:
             self._monitor.ensure_alive()
@@ -106,15 +110,12 @@ class WebTools:
                     timeout=(connect_timeout, timeout),
                     verify=False,
                 )
-                if resp.status_code == 200:
-                    if self._monitor is not None:
-                        self._monitor.record_success("jina")
-                    return resp.text[:25000] if len(resp.text) > 100 else None
-                # 非 200：Jina 接口自身异常，不再重试，交给 monitor 计数
-                last_exc = RuntimeError(
-                    f"Jina HTTP {resp.status_code}: {resp.text[:200]}"
-                )
-                break
+                # 拿到响应 = retry 成功（无论 status code），清零计数
+                if self._monitor is not None:
+                    self._monitor.record_success("jina")
+                if resp.status_code == 200 and len(resp.text) > 100:
+                    return resp.text[:25000]
+                return None
             except Exception as e:
                 last_exc = e
                 if attempt < max_attempts:
