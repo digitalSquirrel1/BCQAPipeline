@@ -74,15 +74,17 @@ async def run_step2(
         condition_threshold=threshold,
     )
 
+    max_turns = pipeline_cfg.get("STEP2_MAX_TURNS", 12)
+    context_limit = pipeline_cfg.get("CONTEXT_TOKEN_LIMIT", 800_000)
+    max_tokens = pipeline_cfg.get("LLM_MAX_TOKENS", 16384)
+
     # Build tools
     tools: list[ToolDef] = [
         make_search_tool(web_tools, semaphores["search"]),
         make_visit_tool(web_tools, llm, semaphores["visit"],
-                        semaphores["llm"], visit_summarize_template),
+                        semaphores["llm"], visit_summarize_template,
+                        max_tokens=max_tokens),
     ]
-
-    max_turns = pipeline_cfg.get("STEP2_MAX_TURNS", 12)
-    context_limit = pipeline_cfg.get("CONTEXT_TOKEN_LIMIT", 800_000)
 
     # Run agent loop
     final_response, messages = await run_agent_loop(
@@ -93,7 +95,7 @@ async def run_step2(
         llm_semaphore=semaphores["llm"],
         max_turns=max_turns,
         temperature=0.5,
-        max_tokens=16384,
+        max_tokens=max_tokens,
         context_token_limit=context_limit,
         step_label=f"Step2 #{seed_entry['index']}.{entity_idx:02d}",
     )
@@ -107,7 +109,7 @@ async def run_step2(
     max_parse_retries = pipeline_cfg.get("LLM_PARSE_MAX_RETRIES", 3)
     regenerate = make_messages_regenerate_fn(
         messages, llm, semaphores["llm"],
-        temperature=0.3, max_tokens=16384,
+        temperature=0.3, max_tokens=max_tokens,
     )
     result = await parse_with_retry(
         final_response, _parse_step2, regenerate,

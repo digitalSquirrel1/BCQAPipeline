@@ -173,10 +173,14 @@ def make_search_tool(web_tools, search_semaphore: asyncio.Semaphore) -> ToolDef:
             queries = [queries]
         num_results = int(arguments.get("num_results", 5))
 
-        all_results = []
-        for q in queries:
+        async def _run_one(q: str) -> list[dict]:
             async with search_semaphore:
-                results = await asyncio.to_thread(web_tools.search, q, num_results)
+                return await asyncio.to_thread(web_tools.search, q, num_results)
+
+        results_per_query = await asyncio.gather(*[_run_one(q) for q in queries])
+
+        all_results = []
+        for results in results_per_query:
             for r in results:
                 all_results.append({
                     "title": r.get("title", ""),
@@ -200,7 +204,8 @@ def make_search_tool(web_tools, search_semaphore: asyncio.Semaphore) -> ToolDef:
 
 def make_visit_tool(web_tools, llm, visit_semaphore: asyncio.Semaphore,
                     llm_semaphore: asyncio.Semaphore,
-                    summarize_prompt_template: str) -> ToolDef:
+                    summarize_prompt_template: str,
+                    max_tokens: int = 16384) -> ToolDef:
     """Create visit tool: fetch URL via Jina, then LLM-summarize relevant to question.
 
     Unlike the reference project's visit tool which returns raw markdown,
@@ -236,7 +241,7 @@ def make_visit_tool(web_tools, llm, visit_semaphore: asyncio.Semaphore,
             summary = await asyncio.to_thread(
                 llm.chat,
                 [{"role": "user", "content": prompt}],
-                0.3, False, 4096,
+                0.3, False, max_tokens,
             )
         return summary
 

@@ -1,27 +1,36 @@
 api_config:
-  LLM_API_KEY: "sk-SinplzzpZpuKwUoHgYhl7BfSBmKDcqoZROldLupRLQwjuibE"
-  LLM_BASE_URL: "https://yibuapi.com/v1"
+  LLM_API_KEY: "sk-OkjD5UkZbwd3rL1lNlygeHdBQJiLMLdMHILmhVKG958ApQBi" # 2604, az from tianyi
+  LLM_BASE_URL: "https://az.gptplus5.com/v1"
+  # LLM_API_KEY: "sk-SinplzzpZpuKwUoHgYhl7BfSBmKDcqoZROldLupRLQwjuibE"
+  # LLM_BASE_URL: "https://yibuapi.com/v1"
   LLM_MODEL: "gemini-3-flash-preview"
   LLM_PROXY: null
   LLM_BACKEND: "openai"          # openai | anthropic
 
 web_tools_config:
+  # SERPER_KEY: null
+  # JINA_KEY: null
   SERPER_KEY: "36b77e7659c306a2dc35cbd0b7caced8eb21c78f"
   JINA_KEY: "jina_f656e2067bdb4c1d9cbeccff62e017afkLS7-SrPc1nLb5Gi7SHLirFXv6f4"
 
 pipeline_config:
   SEED_CSV: "../data/decoded/browse_comp_test_set_decoded.csv"
   OUTPUT_DIR: "../output"
-  MAX_ENTRY_CONCURRENCY: 5       # 同时处理几条种子数据
-  MAX_LLM_CONCURRENCY: 50        # LLM 调用全局并发上限
+  MAX_ENTRY_CONCURRENCY: 80       # 同时处理几条种子数据
+  MAX_LLM_CONCURRENCY: 90        # LLM 调用全局并发上限
   MAX_SEARCH_CONCURRENCY: 100     # Serper API 全局并发上限
   MAX_VISIT_CONCURRENCY: 10       # Jina Reader 全局并发上限
+  THREAD_POOL_SIZE: 256           # asyncio 默认线程池大小（所有 to_thread 调用共享）；
+                                  # 必须 >= MAX_LLM_CONCURRENCY + MAX_SEARCH_CONCURRENCY + MAX_VISIT_CONCURRENCY，
+                                  # 否则上述信号量实际被线程池挤占而失效
   STEP1_MAX_TURNS: 10            # Step1 Agent 最大交互轮次
   STEP2_MAX_TURNS: 12            # Step2 Agent 最大交互轮次
   STEP4_MAX_TURNS: 10            # Step4 校验 Agent 最大交互轮次
   STEP1_MAX_ENTITIES: 10         # 每条种子最多找多少相似实体
   STEP2_CONDITION_THRESHOLD: 0.7 # 条件匹配率阈值（>=80%算有效）
   CONTEXT_TOKEN_LIMIT: 256000    # Agent 上下文压缩阈值（字符数/2 估算 token）
+  LLM_MAX_TOKENS: 32768          # LLM 单次调用最大输出 tokens（reasoning 模型需留足推理预算，不要低于 8192）
+  LLM_PARSE_MAX_RETRIES: 2       # LLM 输出解析失败时，回传错误让模型重新输出的最大次数
   MAX_TOOL_CONTINUOUS_FAILURE: 20 # Serper/Jina 接口连续失败多少次后终止整个管线
   PROGRESS_SNAPSHOT_INTERVAL: 60  # 进度追踪：每隔多少秒记录一行到 jsonl（默认 60s）
   PROGRESS_CHART_INTERVAL: 300    # 进度追踪：每隔多少秒更新 HTML 图表（默认 300s）

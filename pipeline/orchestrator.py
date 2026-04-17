@@ -7,6 +7,7 @@ tracks progress, and aggregates results.
 """
 
 import asyncio
+import concurrent.futures
 import csv
 import json
 import re
@@ -215,6 +216,31 @@ async def run_pipeline(config: dict, llm, web_tools) -> dict:
         Summary dict with counts.
     """
     pipeline_cfg = config.get("pipeline_config", {})
+
+    # ── 扩大默认线程池 ──
+    # 所有 LLM/Serper/Jina 调用都用 asyncio.to_thread 包装同步 SDK，
+    # 共享 asyncio 默认 executor。Python 默认只有 min(32, cpu+4) 个线程，
+    # 会把下方信号量（LLM=90, search=100, visit=10）实际压到 32。
+    # 这里把默认 executor 替换为配置指定大小的线程池。
+    max_semaphore_sum = (
+        pipeline_cfg.get("MAX_LLM_CONCURRENCY", 15)
+        + pipeline_cfg.get("MAX_SEARCH_CONCURRENCY", 20)
+        + pipeline_cfg.get("MAX_VISIT_CONCURRENCY", 8)
+    )
+    thread_pool_size = int(pipeline_cfg.get("THREAD_POOL_SIZE", max_semaphore_sum))
+    assert thread_pool_size >= max_semaphore_sum, (
+        f"THREAD_POOL_SIZE({thread_pool_size}) 必须 >= "
+        f"MAX_LLM_CONCURRENCY + MAX_SEARCH_CONCURRENCY + MAX_VISIT_CONCURRENCY "
+        f"({max_semaphore_sum})，否则信号量会被线程池挤占而失效"
+    )
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(
+        concurrent.futures.ThreadPoolExecutor(
+            max_workers=thread_pool_size,
+            thread_name_prefix="bc-pipeline",
+        )
+    )
+    print(f"[Pipeline] 默认线程池大小: {thread_pool_size}")
 
     # Load seed data
     seed_csv_path = resolve_path(pipeline_cfg["SEED_CSV"])

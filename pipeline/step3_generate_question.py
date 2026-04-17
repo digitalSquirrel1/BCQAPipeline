@@ -75,10 +75,12 @@ async def run_step3(
         {"role": "user", "content": prompt},
     ]
 
+    max_tokens = pipeline_cfg.get("LLM_MAX_TOKENS", 16384)
+
     # Single LLM call
     async with semaphores["llm"]:
         response = await asyncio.to_thread(
-            llm.chat, messages, 0.7, False, 4096,
+            llm.chat, messages, 0.7, False, max_tokens,
         )
     messages.append({"role": "assistant", "content": response})
     print(f"    [Step3 #{seed_entry['index']}.{entity_idx:02d}] LLM 轮次 1/1 完成")
@@ -104,7 +106,7 @@ async def run_step3(
     max_parse_retries = pipeline_cfg.get("LLM_PARSE_MAX_RETRIES", 3)
     regenerate = make_messages_regenerate_fn(
         messages, llm, semaphores["llm"],
-        temperature=0.3, max_tokens=4096,
+        temperature=0.3, max_tokens=max_tokens,
     )
     result = await parse_with_retry(
         response, _parse_step3, regenerate,
