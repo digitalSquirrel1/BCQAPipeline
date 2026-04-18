@@ -1,8 +1,12 @@
 api_config:
-  # LLM_API_KEY: "sk-OkjD5UkZbwd3rL1lNlygeHdBQJiLMLdMHILmhVKG958ApQBi" # 2604, az from tianyi
-  # LLM_BASE_URL: "https://az.gptplus5.com/v1"
-  LLM_API_KEY: "sk-SinplzzpZpuKwUoHgYhl7BfSBmKDcqoZROldLupRLQwjuibE"
-  LLM_BASE_URL: "https://yibuapi.com/v1"
+  # LLM_API_KEY / LLM_BASE_URL 必须是等长的 list；每次调用 LLM/代理接口前随机
+  # 挑同一索引的 (key, url) 组合，以分散单接口并发限制。
+  LLM_API_KEY:
+    - "sk-SinplzzpZpuKwUoHgYhl7BfSBmKDcqoZROldLupRLQwjuibE"
+    - "sk-OkjD5UkZbwd3rL1lNlygeHdBQJiLMLdMHILmhVKG958ApQBi" # 2604, az from tianyi
+  LLM_BASE_URL:
+    - "https://yibuapi.com/v1"
+    - "https://az.gptplus5.com/v1"
   LLM_MODEL: "gemini-3-flash-preview"
   LLM_PROXY: null
   LLM_BACKEND: "openai"          # openai | anthropic
@@ -16,9 +20,9 @@ web_tools_config:
 pipeline_config:
   SEED_CSV: "../data/decoded/browse_comp_test_set_decoded.csv"
   OUTPUT_DIR: "../output"
-  MAX_ENTRY_CONCURRENCY: 80       # 同时处理几条种子数据
-  MAX_LLM_CONCURRENCY: 90        # LLM 调用全局并发上限
-  MAX_SEARCH_CONCURRENCY: 100     # Serper API 全局并发上限
+  MAX_ENTRY_CONCURRENCY: 125       # 同时处理几条种子数据
+  MAX_LLM_CONCURRENCY: 150        # LLM 调用全局并发上限
+  MAX_SEARCH_CONCURRENCY: 60     # Serper API 全局并发上限
   MAX_VISIT_CONCURRENCY: 10       # Jina Reader 全局并发上限
   THREAD_POOL_SIZE: 300           # asyncio 默认线程池大小（所有 to_thread 调用共享）；
                                   # 必须 >= MAX_LLM_CONCURRENCY + MAX_SEARCH_CONCURRENCY + MAX_VISIT_CONCURRENCY，
@@ -31,7 +35,7 @@ pipeline_config:
   STEP1_EXTEND_MAX_ROUNDS: 3    # step1 内部补写循环最多跑几轮 agent-loop（含首轮）
   STEP2_CONDITION_THRESHOLD: 0.7 # 条件匹配率阈值（>=80%算有效）
   CONTEXT_TOKEN_LIMIT: 256000    # Agent 上下文压缩阈值（字符数/2 估算 token）
-  LLM_MAX_TOKENS: 16384          # LLM 单次调用最大输出 tokens（reasoning 模型需留足推理预算，不要低于 8192）
+  LLM_MAX_TOKENS: 32768          # LLM 单次调用最大输出 tokens（reasoning 模型需留足推理预算，不要低于 8192）
   # Step5 改写任务的 max_tokens 专项覆盖 LLM_MAX_TOKENS。
   # 对 reasoning 模型，max_tokens 同时是推理 + 输出预算：reasoning 会吃掉大半，
   # 剩下的才能用来输出带 <<<JSON_START>>>/<<<JSON_END>>> 标记的最终结果。
@@ -43,7 +47,7 @@ pipeline_config:
   ENTRY_MAX_RETRIES: 2           # entry 级瞬时异常的最大重试次数
   LLM_API_MAX_RETRIES: 3         # 单次 LLM API 调用的最大重试次数
   MAX_TOOL_CONTINUOUS_FAILURE: 20 # Serper/Jina 接口连续失败多少次后终止整个管线
-  MAX_LLM_CONTINUOUS_FAILURE: 200 # LLM 接口连续失败多少次后终止整个管线
+  MAX_LLM_CONTINUOUS_FAILURE: 250 # LLM 接口连续失败多少次后终止整个管线
   # —— 连接池中毒保护 ——
   # 累计连续 N 次 APIConnectionError 后，原地重建 OpenAI/httpx 客户端
   # 以清空可能被 RST 污染的 keep-alive 连接池。

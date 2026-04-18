@@ -247,8 +247,8 @@ def _run(
     keepalive_limit = int(pipeline_cfg.get("LLM_MAX_KEEPALIVE_CONNECTIONS", 20))
 
     llm = LLMClient(
-        api_key=api_cfg.get("LLM_API_KEY", ""),
-        base_url=api_cfg.get("LLM_BASE_URL", ""),
+        api_keys=api_cfg.get("LLM_API_KEY") or [],
+        base_urls=api_cfg.get("LLM_BASE_URL") or [],
         model=api_cfg.get("LLM_MODEL", "gpt-4o"),
         backend=api_cfg.get("LLM_BACKEND", "openai"),
         proxy=api_cfg.get("LLM_PROXY"),

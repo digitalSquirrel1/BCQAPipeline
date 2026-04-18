@@ -6,12 +6,14 @@ Web tools: Serper (search) + Jina Reader (visit/read URL).
   - 直连模式: SERPER_KEY 和 JINA_KEY 同时非空，直接调用 google.serper.dev 和
     r.jina.ai。
   - yibuapi 代理模式: SERPER_KEY 和 JINA_KEY 同时为空（null），LLM_BASE_URL
-    必须含 "yibuapi.com"，两个 API 都通过 yibuapi 域名下的代理端点调用，
-    使用 LLM_API_KEY 作为 Bearer token。
+    是等长的 list，每个元素必须含 "yibuapi.com"，两个 API 都通过 yibuapi
+    域名下的代理端点调用，使用 LLM_API_KEY list 中同索引位置的值作为 Bearer
+    token。每次调用前随机挑一个索引以分散单接口并发限制。
 """
 
 import http.client
 import json
+import random
 import time
 from urllib.parse import urlparse
 
@@ -38,8 +40,8 @@ class WebTools:
         self,
         serper_key: str | None,
         jina_key: str | None,
-        llm_api_key: str | None = None,
-        llm_base_url: str | None = None,
+        llm_api_keys: list[str] | None = None,
+        llm_base_urls: list[str] | None = None,
         failure_monitor: FailureMonitor | None = None,
     ):
         self._sess = requests.Session()
@@ -50,19 +52,33 @@ class WebTools:
         has_jina = bool(jina_key)
 
         if not has_serper and not has_jina:
-            # yibuapi 代理模式
+            # yibuapi 代理模式：LLM_API_KEY / LLM_BASE_URL 是等长 list，
+            # 每次调用前随机挑同一索引的 (key, url) 组合，以分散单接口并发限制。
             assert not serper_key and not jina_key, (
                 "yibuapi 代理模式要求 SERPER_KEY 和 JINA_KEY 同时为空"
             )
-            assert llm_base_url and "yibuapi.com" in llm_base_url, (
-                f"yibuapi 代理模式要求 LLM_BASE_URL 包含 'yibuapi.com'，"
-                f"当前: {llm_base_url!r}"
+            assert isinstance(llm_api_keys, list) and isinstance(llm_base_urls, list), (
+                "yibuapi 代理模式要求 llm_api_keys / llm_base_urls 为 list"
             )
-            assert llm_api_key, "yibuapi 代理模式要求 LLM_API_KEY 非空"
-            parsed = urlparse(llm_base_url)
+            assert (
+                len(llm_api_keys) == len(llm_base_urls) and len(llm_api_keys) > 0
+            ), (
+                f"llm_api_keys 和 llm_base_urls 必须等长且非空："
+                f"len(keys)={len(llm_api_keys)}, len(urls)={len(llm_base_urls)}"
+            )
+            for url in llm_base_urls:
+                assert url and "yibuapi.com" in url, (
+                    f"yibuapi 代理模式要求每个 LLM_BASE_URL 包含 'yibuapi.com'，"
+                    f"当前: {url!r}"
+                )
+            for key in llm_api_keys:
+                assert key, "yibuapi 代理模式要求每个 LLM_API_KEY 非空"
             self._proxy_mode = True
-            self._proxy_base = f"{parsed.scheme}://{parsed.netloc}"
-            self._proxy_auth = f"Bearer {llm_api_key}"
+            self._proxy_endpoints: list[tuple[str, str]] = []
+            for key, url in zip(llm_api_keys, llm_base_urls):
+                parsed = urlparse(url)
+                base = f"{parsed.scheme}://{parsed.netloc}"
+                self._proxy_endpoints.append((base, f"Bearer {key}"))
             self.serper_key = None
             self.jina_key = None
         else:
@@ -71,14 +87,17 @@ class WebTools:
                 "若要走 yibuapi 代理，请将两者都设为 null"
             )
             self._proxy_mode = False
-            self._proxy_base = None
-            self._proxy_auth = None
+            self._proxy_endpoints = []
             self.serper_key = serper_key
             self.jina_key = jina_key
 
     @property
     def proxy_mode(self) -> bool:
         return self._proxy_mode
+
+    def _pick_proxy(self) -> tuple[str, str]:
+        """随机挑选一个 (proxy_base, proxy_auth)。仅在 proxy_mode 下可用。"""
+        return random.choice(self._proxy_endpoints)
 
     def search(self, query: str, num: int = 5) -> list[dict]:
         """Search via Serper API. Returns list of {title, link, snippet}.
@@ -99,13 +118,16 @@ class WebTools:
             self._monitor.ensure_alive()
 
         last_exc: Exception | None = None
+        last_url: str | None = None
         for attempt in range(1, 4):
             try:
                 if self._proxy_mode:
+                    proxy_base, proxy_auth = self._pick_proxy()
+                    last_url = proxy_base
                     resp = self._sess.post(
-                        f"{self._proxy_base}/serper/search",
+                        f"{proxy_base}/serper/search",
                         headers={
-                            "Authorization": self._proxy_auth,
+                            "Authorization": proxy_auth,
                             "Content-Type": "application/json",
                         },
                         data=json.dumps({"q": query, "num": num}),
@@ -114,6 +136,7 @@ class WebTools:
                     )
                     result = resp.json().get("organic", [])
                 else:
+                    last_url = "https://google.serper.dev"
                     conn = http.client.HTTPSConnection("google.serper.dev", timeout=15)
                     conn.request(
                         "POST", "/search",
@@ -130,10 +153,14 @@ class WebTools:
                 return result
             except Exception as e:
                 last_exc = e
+                print(
+                    f"  [Serper retry {attempt}/3] url={last_url} "
+                    f"{type(e).__name__}: {e}"
+                )
                 if attempt < 3:
                     time.sleep(1 * attempt)
                     continue
-        print(f"  [Serper Error] {last_exc}")
+        print(f"  [Serper Error] url={last_url} {last_exc}")
         if self._monitor is not None:
             self._monitor.record_failure("serper")  # 达到阈值会抛 ToolFailureFatal
         return []
@@ -163,13 +190,16 @@ class WebTools:
         connect_timeout = 10
         max_attempts = 3
         last_exc: Exception | None = None
+        last_url: str | None = None
         for attempt in range(1, max_attempts + 1):
             try:
                 if self._proxy_mode:
+                    proxy_base, proxy_auth = self._pick_proxy()
+                    last_url = proxy_base
                     resp = self._sess.post(
-                        f"{self._proxy_base}/jina_reader/read/",
+                        f"{proxy_base}/jina_reader/read/",
                         headers={
-                            "Authorization": self._proxy_auth,
+                            "Authorization": proxy_auth,
                             "Content-Type": "application/json",
                         },
                         data=json.dumps({"url": url}),
@@ -177,6 +207,7 @@ class WebTools:
                         verify=False,
                     )
                 else:
+                    last_url = "https://r.jina.ai"
                     resp = self._sess.get(
                         f"https://r.jina.ai/{url}",
                         headers={
@@ -202,10 +233,14 @@ class WebTools:
                 return content[:25000] if len(content) > 100 else None
             except Exception as e:
                 last_exc = e
+                print(
+                    f"  [Jina retry {attempt}/{max_attempts}] url={last_url} "
+                    f"{type(e).__name__}: {e}"
+                )
                 if attempt < max_attempts:
                     time.sleep(1.5 * attempt)
                     continue
-        print(f"  [Jina Error] {last_exc}")
+        print(f"  [Jina Error] url={last_url} {last_exc}")
         if self._monitor is not None:
             self._monitor.record_failure("jina")  # 达到阈值会抛 ToolFailureFatal
         return None
