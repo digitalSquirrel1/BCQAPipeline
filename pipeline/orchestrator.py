@@ -166,8 +166,29 @@ async def process_one_entry(
     # Check if already complete
     done_marker = task_dir / "done.marker"
     if done_marker.exists():
-        await progress.record_skip()
-        return
+        pipeline_cfg = config.get("pipeline_config", {})
+        min_entities = int(pipeline_cfg.get("STEP1_MIN_ENTITIES", 0))
+        needs_topup = False
+        existing_count = 0
+        if min_entities > 0:
+            step1_data = load_checkpoint(task_dir / "step1_entities.json")
+            if step1_data is not None:
+                existing_count = len(step1_data.get("entities", []))
+                if existing_count < min_entities:
+                    needs_topup = True
+
+        if needs_topup:
+            print(f"  [Entry {idx}] Top-up: {existing_count} < min {min_entities}, "
+                  f"reopening done entry")
+            done_marker.unlink()
+            # Wipe per-entry JSONLs so the re-run (which replays cached step2-4
+            # results for old entities via checkpoint) does not duplicate their
+            # pair records on top of what is already written.
+            (task_dir / "new_pairs_verified.jsonl").unlink(missing_ok=True)
+            (task_dir / "new_pairs_failed.jsonl").unlink(missing_ok=True)
+        else:
+            await progress.record_skip()
+            return
 
     # Save seed data
     seed_path = task_dir / "seed.json"

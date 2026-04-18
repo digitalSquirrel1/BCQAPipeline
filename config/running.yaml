@@ -27,6 +27,8 @@ pipeline_config:
   STEP2_MAX_TURNS: 12            # Step2 Agent 最大交互轮次
   STEP4_MAX_TURNS: 10            # Step4 校验 Agent 最大交互轮次
   STEP1_MAX_ENTITIES: 10         # 每条种子最多找多少相似实体
+  STEP1_MIN_ENTITIES: 3         # 每条种子最少的相似实体数；续跑时若 done.marker 已存在但实体不足会触发补写，首次运行也会校验；设为 0 关闭
+  STEP1_EXTEND_MAX_ROUNDS: 3    # step1 内部补写循环最多跑几轮 agent-loop（含首轮）
   STEP2_CONDITION_THRESHOLD: 0.7 # 条件匹配率阈值（>=80%算有效）
   CONTEXT_TOKEN_LIMIT: 256000    # Agent 上下文压缩阈值（字符数/2 估算 token）
   LLM_MAX_TOKENS: 32768          # LLM 单次调用最大输出 tokens（reasoning 模型需留足推理预算，不要低于 8192）
