@@ -1,8 +1,10 @@
 api_config:
-  LLM_API_KEY: "sk-OkjD5UkZbwd3rL1lNlygeHdBQJiLMLdMHILmhVKG958ApQBi" # 2604, az from tianyi
-  LLM_BASE_URL: "https://az.gptplus5.com/v1"
-  # LLM_API_KEY: "sk-SinplzzpZpuKwUoHgYhl7BfSBmKDcqoZROldLupRLQwjuibE"
-  # LLM_BASE_URL: "https://yibuapi.com/v1"
+  # LLM_API_KEY / LLM_BASE_URL 必须是等长的 list；每次调用 LLM/代理接口前随机
+  # 挑同一索引的 (key, url) 组合，以分散单接口并发限制。
+  LLM_API_KEY:
+    - "sk-SinplzzpZpuKwUoHgYhl7BfSBmKDcqoZROldLupRLQwjuibE"
+  LLM_BASE_URL:
+    - "https://yibuapi.com/v1"
   LLM_MODEL: "gemini-3-flash-preview"
   LLM_PROXY: null
   LLM_BACKEND: "openai"          # openai | anthropic
@@ -16,8 +18,8 @@ web_tools_config:
 pipeline_config:
   SEED_CSV: "../data/decoded/browse_comp_test_set_decoded.csv"
   OUTPUT_DIR: "../output"
-  MAX_ENTRY_CONCURRENCY: 80       # 同时处理几条种子数据
-  MAX_LLM_CONCURRENCY: 90        # LLM 调用全局并发上限
+  MAX_ENTRY_CONCURRENCY: 90       # 同时处理几条种子数据
+  MAX_LLM_CONCURRENCY: 100        # LLM 调用全局并发上限
   MAX_SEARCH_CONCURRENCY: 100     # Serper API 全局并发上限
   MAX_VISIT_CONCURRENCY: 10       # Jina Reader 全局并发上限
   THREAD_POOL_SIZE: 256           # asyncio 默认线程池大小（所有 to_thread 调用共享）；
@@ -26,7 +28,7 @@ pipeline_config:
   STEP1_MAX_TURNS: 10            # Step1 Agent 最大交互轮次
   STEP2_MAX_TURNS: 12            # Step2 Agent 最大交互轮次
   STEP4_MAX_TURNS: 10            # Step4 校验 Agent 最大交互轮次
-  STEP1_MAX_ENTITIES: 10         # 每条种子最多找多少相似实体
+  STEP1_MAX_ENTITIES: 2         # 每条种子最多找多少相似实体
   STEP2_CONDITION_THRESHOLD: 0.7 # 条件匹配率阈值（>=80%算有效）
   CONTEXT_TOKEN_LIMIT: 256000    # Agent 上下文压缩阈值（字符数/2 估算 token）
   LLM_MAX_TOKENS: 32768          # LLM 单次调用最大输出 tokens（reasoning 模型需留足推理预算，不要低于 8192）

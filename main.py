@@ -728,9 +728,11 @@ def main():
         max_continuous_failure=max_tool_continuous_failure,
         per_tool_thresholds={"llm": max_llm_continuous_failure},
     )
+    llm_api_keys = api_cfg.get("LLM_API_KEY") or []
+    llm_base_urls = api_cfg.get("LLM_BASE_URL") or []
     llm = LLMClient(
-        api_key=api_cfg.get("LLM_API_KEY", ""),
-        base_url=api_cfg.get("LLM_BASE_URL", ""),
+        api_keys=llm_api_keys,
+        base_urls=llm_base_urls,
         model=api_cfg.get("LLM_MODEL", "gpt-4o"),
         backend=api_cfg.get("LLM_BACKEND", "openai"),
         proxy=api_cfg.get("LLM_PROXY"),
@@ -743,8 +745,8 @@ def main():
     web_tools = WebTools(
         serper_key=web_cfg.get("SERPER_KEY"),
         jina_key=web_cfg.get("JINA_KEY"),
-        llm_api_key=api_cfg.get("LLM_API_KEY"),
-        llm_base_url=api_cfg.get("LLM_BASE_URL"),
+        llm_api_keys=llm_api_keys,
+        llm_base_urls=llm_base_urls,
         failure_monitor=failure_monitor,
     )
     print(f"[Main] Serper/Jina 连续失败阈值: {max_tool_continuous_failure}")
@@ -754,7 +756,7 @@ def main():
 
     print(f"[Main] Model: {api_cfg.get('LLM_MODEL')}")
     print(f"[Main] Backend: {api_cfg.get('LLM_BACKEND')}")
-    print(f"[Main] Base URL: {api_cfg.get('LLM_BASE_URL')}")
+    print(f"[Main] Base URL (list, {len(llm_base_urls)}): {llm_base_urls}")
 
     # ── 进度追踪配置 ──
     snapshot_interval = int(pipeline_cfg.get("PROGRESS_SNAPSHOT_INTERVAL", 60))

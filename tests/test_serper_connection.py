@@ -10,6 +10,7 @@ Serper connectivity check helper.
 
 import http.client
 import json
+import random
 import sys
 from pathlib import Path
 from urllib.parse import urlparse
@@ -113,12 +114,19 @@ def check_serper_connection(query: str = "OpenAI", timeout: int = 15) -> dict:
     web_cfg = cfg.get("web_tools_config", {})
     serper_key = web_cfg.get("SERPER_KEY")
     jina_key = web_cfg.get("JINA_KEY")
-    llm_api_key = api_cfg.get("LLM_API_KEY", "")
-    llm_base_url = api_cfg.get("LLM_BASE_URL", "")
+    llm_api_keys = api_cfg.get("LLM_API_KEY") or []
+    llm_base_urls = api_cfg.get("LLM_BASE_URL") or []
 
     try:
         if not serper_key and not jina_key:
-            # 代理模式
+            # 代理模式：随机挑同一索引的 (key, url) 组合
+            assert (
+                isinstance(llm_api_keys, list) and isinstance(llm_base_urls, list)
+                and len(llm_api_keys) == len(llm_base_urls) and len(llm_api_keys) > 0
+            ), "LLM_API_KEY / LLM_BASE_URL 必须是等长非空 list"
+            idx = random.randrange(len(llm_api_keys))
+            llm_api_key = llm_api_keys[idx]
+            llm_base_url = llm_base_urls[idx]
             assert "yibuapi.com" in (llm_base_url or ""), (
                 "SERPER_KEY/JINA_KEY 为空时 LLM_BASE_URL 必须含 yibuapi.com"
             )
