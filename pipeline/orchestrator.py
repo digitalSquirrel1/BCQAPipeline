@@ -24,6 +24,7 @@ from pipeline.step1_find_entities import run_step1
 from pipeline.step2_find_conditions import run_step2
 from pipeline.step3_generate_question import run_step3
 from pipeline.step4_verify import run_step4
+from pipeline.step5_paraphrase import run_step5
 
 try:
     from openai import APIConnectionError, APITimeoutError, InternalServerError, RateLimitError
@@ -181,10 +182,11 @@ async def process_one_entry(
             print(f"  [Entry {idx}] Top-up: {existing_count} < min {min_entities}, "
                   f"reopening done entry")
             done_marker.unlink()
-            # Wipe per-entry JSONLs so the re-run (which replays cached step2-4
+            # Wipe per-entry JSONLs so the re-run (which replays cached step2-5
             # results for old entities via checkpoint) does not duplicate their
             # pair records on top of what is already written.
             (task_dir / "new_pairs_verified.jsonl").unlink(missing_ok=True)
+            (task_dir / "new_pairs_verified_paraphrased.jsonl").unlink(missing_ok=True)
             (task_dir / "new_pairs_failed.jsonl").unlink(missing_ok=True)
         else:
             await progress.record_skip()
@@ -205,8 +207,10 @@ async def process_one_entry(
             # 而出现重复条目。step2/3/4 自身有 checkpoint 缓存,重建几乎零开销。
             # 同时清掉上次进程被硬杀残留的半行。
             verified_path = task_dir / "new_pairs_verified.jsonl"
+            paraphrased_verified_path = task_dir / "new_pairs_verified_paraphrased.jsonl"
             failed_path = task_dir / "new_pairs_failed.jsonl"
             verified_path.unlink(missing_ok=True)
+            paraphrased_verified_path.unlink(missing_ok=True)
             failed_path.unlink(missing_ok=True)
 
             # Step 1: Find similar entities
@@ -216,7 +220,7 @@ async def process_one_entry(
             print(f"{'='*60}")
             entities = await run_step1(seed_entry, task_dir, llm, web_tools, semaphores, config)
 
-            # Step 2, 3, 4: Process each candidate entity sequentially
+            # Step 2-5: Process each candidate entity sequentially
             new_pairs_count = 0
 
             for ent_idx, entity in enumerate(entities):
@@ -256,6 +260,16 @@ async def process_one_entry(
 
                 if step4_result["verified"]:
                     append_jsonl(verified_path, pair_record)
+                    step5_result = await run_step5(
+                        step3_result, step4_result, ent_idx, task_dir,
+                        llm, semaphores, config,
+                    )
+                    paraphrased_pair_record = {
+                        **pair_record,
+                        "problem": step5_result["paraphrased_problem"],
+                        "ori_problem": step5_result["ori_problem"],
+                    }
+                    append_jsonl(paraphrased_verified_path, paraphrased_pair_record)
                     new_pairs_count += 1
                 else:
                     pair_record["verification_failures"] = [
@@ -370,11 +384,14 @@ async def run_pipeline(config: dict, llm, web_tools) -> dict:
 
     # Aggregate verified and failed pairs into global files
     all_verified_path = output_dir / "all_new_pairs_verified.jsonl"
+    all_paraphrased_verified_path = output_dir / "all_new_pairs_verified_paraphrased.jsonl"
     all_failed_path = output_dir / "all_new_pairs_failed.jsonl"
     total_verified = 0
+    total_paraphrased_verified = 0
     total_failed = 0
 
     with open(all_verified_path, "w", encoding="utf-8") as v_out, \
+         open(all_paraphrased_verified_path, "w", encoding="utf-8") as pv_out, \
          open(all_failed_path, "w", encoding="utf-8") as f_out:
         for entry in entries:
             dir_name = f"{entry['index']:04d}_{_sanitize_dirname(entry['problem_topic'])}"
@@ -382,6 +399,7 @@ async def run_pipeline(config: dict, llm, web_tools) -> dict:
 
             for src, dst, counter_name in [
                 (entry_dir / "new_pairs_verified.jsonl", v_out, "verified"),
+                (entry_dir / "new_pairs_verified_paraphrased.jsonl", pv_out, "paraphrased_verified"),
                 (entry_dir / "new_pairs_failed.jsonl", f_out, "failed"),
             ]:
                 if src.exists():
@@ -390,6 +408,8 @@ async def run_pipeline(config: dict, llm, web_tools) -> dict:
                             dst.write(line.strip() + "\n")
                             if counter_name == "verified":
                                 total_verified += 1
+                            elif counter_name == "paraphrased_verified":
+                                total_paraphrased_verified += 1
                             else:
                                 total_failed += 1
 
@@ -400,8 +420,10 @@ async def run_pipeline(config: dict, llm, web_tools) -> dict:
     print(f"  Skipped: {progress.skipped}")
     print(f"  Failed: {progress.failed}")
     print(f"  Verified pairs: {total_verified}")
+    print(f"  Paraphrased verified pairs: {total_paraphrased_verified}")
     print(f"  Failed pairs: {total_failed}")
     print(f"  Aggregated verified: {all_verified_path}")
+    print(f"  Aggregated paraphrased verified: {all_paraphrased_verified_path}")
     print(f"  Aggregated failed: {all_failed_path}")
     print(f"{'='*60}")
 
@@ -411,5 +433,6 @@ async def run_pipeline(config: dict, llm, web_tools) -> dict:
         "skipped": progress.skipped,
         "failed": progress.failed,
         "verified_pairs": total_verified,
+        "paraphrased_verified_pairs": total_paraphrased_verified,
         "failed_pairs": total_failed,
     }

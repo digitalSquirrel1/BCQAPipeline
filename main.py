@@ -77,14 +77,15 @@ def _apply_overrides(config: dict, args: argparse.Namespace) -> dict:
 # ─── 进度追踪 ─────────────────────────────────────────────────────────────────
 
 def _count_entry_entities(entry_dir: Path) -> tuple[int, int]:
-    """返回单个 entry 目录下的 (completed_entities, total_entities)。
+    """Return per-entry entity progress as (completed_entities, total_entities).
 
-    判定规则:
-      - total: step1_entities.json 中 entities 数组长度；文件不存在返回 (0,0)
-      - 单个 entity i 完成 iff 满足任一:
-        * done.marker 存在（整个 entry 完成，所有 entity 一并完成）
-        * step4_{i:02d}.json 存在（完整走完四步）
-        * step2_{i:02d}.json 存在且 is_valid=False（step2 判定无效丢弃）
+    Entity completion is inferred only from per-entity step artifacts:
+      - `step5_{i:02d}.json` exists
+      - or `step4_{i:02d}.json` exists with `verified == False`
+      - or `step2_{i:02d}.json` exists with `is_valid == False`
+
+    `done.marker` is intentionally not used here because it is an entry-level
+    marker and top-up logic may temporarily remove/recreate it.
     """
     step1_path = entry_dir / "step1_entities.json"
     if not step1_path.exists():
@@ -97,15 +98,20 @@ def _count_entry_entities(entry_dir: Path) -> tuple[int, int]:
     if total == 0:
         return 0, 0
 
-    # Fast path: 整个 entry 已完成
-    if (entry_dir / "done.marker").exists():
-        return total, total
-
     completed = 0
     for i in range(total):
-        if (entry_dir / f"step4_{i:02d}.json").exists():
+        if (entry_dir / f"step5_{i:02d}.json").exists():
             completed += 1
             continue
+        step4_path = entry_dir / f"step4_{i:02d}.json"
+        if step4_path.exists():
+            try:
+                step4_data = json.loads(step4_path.read_text(encoding="utf-8"))
+                if not step4_data.get("verified", False):
+                    completed += 1
+                    continue
+            except Exception:
+                pass
         s2_path = entry_dir / f"step2_{i:02d}.json"
         if s2_path.exists():
             try:
@@ -142,7 +148,7 @@ def _count_completed(output_dir: Path) -> tuple[int, int, int, int, int]:
         ce, te = _count_entry_entities(entry_dir)
         completed_entities += ce
         total_entities += te
-        verified_path = entry_dir / "new_pairs_verified.jsonl"
+        verified_path = entry_dir / "new_pairs_verified_paraphrased.jsonl"
         if verified_path.exists():
             try:
                 text = verified_path.read_text(encoding="utf-8").strip()
@@ -157,6 +163,7 @@ _STEP_PATTERNS = [
     ("step2", "step2_find_conditions"),
     ("step3", "step3_generate_question"),
     ("step4", "step4_verify"),
+    ("step5", "step5_paraphrase"),
 ]
 
 
@@ -178,11 +185,13 @@ def _infer_failed_step(traceback_str: str, entry_dir: Path) -> str:
     latest = "step1"
     for f in entry_dir.iterdir():
         name = f.name
-        if name.startswith("step4_"):
+        if name.startswith("step5_"):
+            latest = "step5"
+        elif name.startswith("step4_") and latest != "step5":
             latest = "step4"
-        elif name.startswith("step3_") and latest != "step4":
+        elif name.startswith("step3_") and latest not in ("step4", "step5"):
             latest = "step3"
-        elif name.startswith("step2_") and latest not in ("step3", "step4"):
+        elif name.startswith("step2_") and latest not in ("step3", "step4", "step5"):
             latest = "step2"
     return latest
 

@@ -4,7 +4,7 @@ Aggregate completed and verified QA pairs into OUTPUT_DIR/new_queries_gather.jso
 
 Rules:
 1. Read OUTPUT_DIR from running.yaml (or --config override).
-2. Only export QA pairs that have complete step2/step3/step4 artifacts and pass step4 verification.
+2. Only export QA pairs that have complete step2/step3/step4/step5 artifacts and pass step4 verification.
 3. Overwrite the target JSONL from scratch on every run.
 4. Show a terminal progress bar while scanning.
 """
@@ -104,6 +104,7 @@ def _build_record(
     step2_result: dict,
     step3_result: dict,
     step4_result: dict,
+    step5_result: dict,
     entry_dir: Path,
 ) -> dict:
     return {
@@ -129,12 +130,13 @@ def _build_record(
         "step2_timestamp": step2_result.get("timestamp"),
         "step3_timestamp": step3_result.get("timestamp"),
         "step4_timestamp": step4_result.get("timestamp"),
+        "step5_timestamp": step5_result.get("timestamp"),
     }
 
 
 def _gather_entry_records(entry_dir: Path) -> list[dict]:
     seed_data = _load_json(entry_dir / "seed.json")
-    verified_pairs = _load_jsonl(entry_dir / "new_pairs_verified.jsonl")
+    verified_pairs = _load_jsonl(entry_dir / "new_pairs_verified_paraphrased.jsonl")
 
     if not seed_data or not verified_pairs:
         return []
@@ -148,8 +150,9 @@ def _gather_entry_records(entry_dir: Path) -> list[dict]:
         step2_result = _load_json(entry_dir / f"step2_{entity_index:02d}.json")
         step3_result = _load_json(entry_dir / f"step3_{entity_index:02d}.json")
         step4_result = _load_json(entry_dir / f"step4_{entity_index:02d}.json")
+        step5_result = _load_json(entry_dir / f"step5_{entity_index:02d}.json")
 
-        if not step2_result or not step3_result or not step4_result:
+        if not step2_result or not step3_result or not step4_result or not step5_result:
             continue
         if not step2_result.get("is_valid", False):
             continue
@@ -161,6 +164,8 @@ def _gather_entry_records(entry_dir: Path) -> list[dict]:
             continue
         if step4_result.get("entity_index") != entity_index:
             continue
+        if step5_result.get("entity_index") != entity_index:
+            continue
 
         gathered.append(
             _build_record(
@@ -169,6 +174,7 @@ def _gather_entry_records(entry_dir: Path) -> list[dict]:
                 step2_result=step2_result,
                 step3_result=step3_result,
                 step4_result=step4_result,
+                step5_result=step5_result,
                 entry_dir=entry_dir,
             )
         )
