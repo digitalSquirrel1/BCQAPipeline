@@ -23,7 +23,11 @@ from pipeline.checkpoint import save_checkpoint, load_checkpoint
 CHECKPOINT_FILE = "step1_entities.json"
 
 
-def _format_existing_block(existing_entities: list[dict], max_new: int) -> str:
+def _format_existing_block(
+    existing_entities: list[dict],
+    max_new: int,
+    required_min: int,
+) -> str:
     """Render the "already generated" preamble injected before the user prompt
     when extending an existing entity list. Returns empty string when there is
     nothing to dedupe against."""
@@ -38,7 +42,13 @@ def _format_existing_block(existing_entities: list[dict], max_new: int) -> str:
         else:
             lines.append(f"- {name}")
     lines.append("")
-    lines.append(f"下面是本轮任务：请**再找 {max_new} 个**与上述都不同的新相似实体，满足同样的筛选条件。")
+    current_count = len(existing_entities)
+    still_needed = max(required_min - current_count, 0)
+    lines.append(f"下面是本轮任务：请**再找最多 {max_new} 个**与上述都不同的新相似实体，满足同样的筛选条件。")
+    lines.append(
+        f"注意：当前已找到 {current_count} 个，最终总数仍然必须至少达到 {required_min} 个；"
+        f"本轮至少需要补足 {still_needed} 个才满足最小数量要求。"
+    )
     lines.append("")
     lines.append("---")
     lines.append("")
@@ -118,9 +128,13 @@ async def run_step1(
             problem=seed_entry["problem"],
             answer=seed_entry["answer"],
             problem_topic=seed_entry["problem_topic"],
+            min_entities=required_min,
             max_entities=max_new,
         )
-        user_prompt = _format_existing_block(existing_entities, max_new) + base_prompt
+        user_prompt = (
+            _format_existing_block(existing_entities, max_new, required_min)
+            + base_prompt
+        )
 
         round_label = f"Step1 #{seed_entry['index']}"
         if existing_entities:

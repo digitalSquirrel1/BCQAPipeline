@@ -166,9 +166,10 @@ async def process_one_entry(
 
     # Check if already complete
     done_marker = task_dir / "done.marker"
+    pipeline_cfg = config.get("pipeline_config", {})
+    min_entities = int(pipeline_cfg.get("STEP1_MIN_ENTITIES", 0))
+
     if done_marker.exists():
-        pipeline_cfg = config.get("pipeline_config", {})
-        min_entities = int(pipeline_cfg.get("STEP1_MIN_ENTITIES", 0))
         needs_topup = False
         existing_count = 0
         if min_entities > 0:
