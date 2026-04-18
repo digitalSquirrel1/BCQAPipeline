@@ -26,57 +26,39 @@ ssl._create_default_https_context = ssl._create_unverified_context
 class LLMClient:
     def __init__(
         self,
-        api_keys: list[str],
-        base_urls: list[str],
+        api_key: str,
+        base_url: str,
         model: str,
         backend: str = "openai",
         proxy: str | None = None,
         api_max_retries: int = 3,
         failure_monitor: FailureMonitor | None = None,
     ):
-        assert isinstance(api_keys, list) and isinstance(base_urls, list), (
-            "api_keys 和 base_urls 必须是 list"
-        )
-        assert len(api_keys) == len(base_urls) and len(api_keys) > 0, (
-            f"api_keys 和 base_urls 必须等长且非空: "
-            f"len(api_keys)={len(api_keys)}, len(base_urls)={len(base_urls)}"
-        )
         self.model = model
         self.backend = backend
         self.api_max_retries = api_max_retries
         self.failure_monitor = failure_monitor
-        self._api_keys = list(api_keys)
-        self._base_urls = list(base_urls)
 
         if backend == "anthropic":
             import anthropic
 
-            self._ant_clients = [
-                anthropic.Anthropic(
-                    api_key=(k or os.getenv("ANTHROPIC_API_KEY", "")),
-                    timeout=60.0,
-                )
-                for k in api_keys
-            ]
-            self._oai_clients = None
+            self._ant = anthropic.Anthropic(
+                api_key=api_key or os.getenv("ANTHROPIC_API_KEY", ""),
+                timeout=60.0,
+            )
+            self._oai = None
         else:
-            self._ant_clients = None
-            self._oai_clients = [
-                OpenAI(
-                    api_key=k,
-                    base_url=u,
-                    timeout=60.0,
-                    http_client=httpx.Client(
-                        verify=False,
-                        proxy=proxy or None,
-                        timeout=60,
-                    ),
-                )
-                for k, u in zip(api_keys, base_urls)
-            ]
-
-    def _pick_index(self) -> int:
-        return random.randrange(len(self._api_keys))
+            self._ant = None
+            self._oai = OpenAI(
+                api_key=api_key,
+                base_url=base_url,
+                timeout=60.0,
+                http_client=httpx.Client(
+                    verify=False,
+                    proxy=proxy or None,
+                    timeout=60,
+                ),
+            )
 
     def chat(
         self,
@@ -85,17 +67,12 @@ class LLMClient:
         json_mode: bool = False,
         max_tokens: int = 16384,
     ) -> str:
-        """Synchronous chat call with built-in retry.
-
-        每次 chat() 调用前随机挑选一个 (api_key, base_url) 组合（两者同索引），
-        该次调用（含内部重试）都使用同一个 client。
-        """
+        """Synchronous chat call with built-in retry."""
         if self.failure_monitor is not None:
             self.failure_monitor.ensure_alive()
-        idx = self._pick_index()
         if self.backend == "anthropic":
-            return self._ant_chat(self._ant_clients[idx], messages, temperature, max_tokens)
-        return self._oai_chat(self._oai_clients[idx], messages, temperature, json_mode, max_tokens)
+            return self._ant_chat(messages, temperature, max_tokens)
+        return self._oai_chat(messages, temperature, json_mode, max_tokens)
 
     def _sleep_before_retry(self, attempt: int, base_delay: float) -> None:
         backoff = base_delay * (2 ** (attempt - 1))
@@ -103,7 +80,6 @@ class LLMClient:
 
     def _oai_chat(
         self,
-        oai_client: OpenAI,
         messages: list,
         temperature: float,
         json_mode: bool,
@@ -119,7 +95,7 @@ class LLMClient:
         last_exc: Exception | None = None
         for attempt in range(1, max_retries + 1):
             try:
-                resp = oai_client.chat.completions.create(
+                resp = self._oai.chat.completions.create(
                     model=self.model,
                     messages=messages,
                     **kwargs,
@@ -143,7 +119,6 @@ class LLMClient:
 
     def _ant_chat(
         self,
-        ant_client,
         messages: list,
         temperature: float,
         max_tokens: int,
@@ -165,7 +140,7 @@ class LLMClient:
         last_exc: Exception | None = None
         for attempt in range(1, max_retries + 1):
             try:
-                resp = ant_client.messages.create(**kwargs)
+                resp = self._ant.messages.create(**kwargs)
                 if self.failure_monitor is not None:
                     self.failure_monitor.record_success("llm")
                 return resp.content[0].text

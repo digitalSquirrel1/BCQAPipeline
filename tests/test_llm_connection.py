@@ -19,8 +19,8 @@ def _build_client() -> tuple[LLMClient, dict]:
     cfg = load_config()
     api_cfg = cfg.get("api_config", {})
     client = LLMClient(
-        api_keys=api_cfg.get("LLM_API_KEY") or [],
-        base_urls=api_cfg.get("LLM_BASE_URL") or [],
+        api_key=api_cfg.get("LLM_API_KEY", ""),
+        base_url=api_cfg.get("LLM_BASE_URL", ""),
         model=api_cfg.get("LLM_MODEL", "gpt-4o"),
         backend=api_cfg.get("LLM_BACKEND", "openai"),
         proxy=api_cfg.get("LLM_PROXY"),
@@ -76,15 +76,12 @@ def check_llm_connection(
 
 def main() -> int:
     _, api_cfg = _build_client()
-    api_keys = api_cfg.get("LLM_API_KEY") or []
-    base_urls = api_cfg.get("LLM_BASE_URL") or []
-    masked_keys = [
-        f"{k[:8]}...{k[-4:]}" if k else "(empty)" for k in api_keys
-    ]
+    api_key = api_cfg.get("LLM_API_KEY", "")
+    masked_key = f"{api_key[:8]}...{api_key[-4:]}" if api_key else "(empty)"
 
-    print(f"BASE_URL   : ({len(base_urls)}) {base_urls}")
+    print(f"BASE_URL   : {api_cfg.get('LLM_BASE_URL')}")
     print(f"MODEL      : {api_cfg.get('LLM_MODEL')}")
-    print(f"API_KEY    : ({len(masked_keys)}) {masked_keys}")
+    print(f"API_KEY    : {masked_key}")
     print(f"PROXY      : {api_cfg.get('LLM_PROXY') or '(none)'}")
     print(f"BACKEND    : {api_cfg.get('LLM_BACKEND')}")
     print(f"EVAL_COUNT : {EVAL_COUNT}")

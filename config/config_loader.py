@@ -50,26 +50,8 @@ def load_config() -> dict:
     config_path = get_config_path()
     if config_path not in _config_cache:
         with open(config_path, encoding="utf-8") as f:
-            cfg = yaml.safe_load(f) or {}
-        _validate_llm_endpoint_lists(cfg)
-        _config_cache[config_path] = cfg
+            _config_cache[config_path] = yaml.safe_load(f) or {}
     return _config_cache[config_path]
-
-
-def _validate_llm_endpoint_lists(cfg: dict) -> None:
-    """LLM_API_KEY 和 LLM_BASE_URL 必须是等长、非空的 list。"""
-    api_cfg = cfg.get("api_config", {}) or {}
-    keys = api_cfg.get("LLM_API_KEY")
-    urls = api_cfg.get("LLM_BASE_URL")
-    assert isinstance(keys, list) and isinstance(urls, list), (
-        f"LLM_API_KEY 和 LLM_BASE_URL 必须是 list，当前: "
-        f"LLM_API_KEY={type(keys).__name__}, LLM_BASE_URL={type(urls).__name__}"
-    )
-    assert len(keys) == len(urls), (
-        f"LLM_API_KEY 和 LLM_BASE_URL 长度必须相同："
-        f"len(LLM_API_KEY)={len(keys)}, len(LLM_BASE_URL)={len(urls)}"
-    )
-    assert len(keys) > 0, "LLM_API_KEY / LLM_BASE_URL 不能为空 list"
 
 
 def get_prompt(prompt_rel_path: str) -> str:
