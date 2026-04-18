@@ -325,6 +325,7 @@ async def run_agent_loop(
     max_tokens: int = 16384,
     context_token_limit: int = 800_000,
     step_label: str = "Agent",
+    final_turn_prompt: str | None = None,
 ) -> tuple[str, list[dict]]:
     """Run async multi-turn Agent loop.
 
@@ -405,11 +406,38 @@ async def run_agent_loop(
             "content": "\n\n".join(tool_result_parts),
         })
 
-    # Reached max_turns
+    # Reached max_turns — locate the last assistant reply so we can decide
+    # whether to grant one extra "final answer" turn.
     last_assistant = ""
     for m in reversed(messages):
         if m["role"] == "assistant":
             last_assistant = m["content"]
             break
+
+    # If the last assistant reply still contains tool calls, the result would
+    # fail JSON-marker parsing downstream. Grant one extra turn that forbids
+    # tools and forces a final answer grounded in existing history.
+    if final_turn_prompt and parse_tool_calls(last_assistant):
+        print(
+            f"    [{step_label}] Reached max turns ({max_turns}) with pending tool calls; "
+            f"granting one final-answer turn (no tools)"
+        )
+        messages.append({"role": "user", "content": final_turn_prompt})
+        messages = _compact_tool_results(messages, context_token_limit)
+        try:
+            async with llm_semaphore:
+                final_response = await asyncio.to_thread(
+                    llm.chat, messages,
+                    temperature, False, max_tokens,
+                )
+        except Exception as exc:
+            print(f"    [{step_label}] Final-answer turn failed ({type(exc).__name__}: {exc}); "
+                  f"falling back to last assistant reply")
+            return last_assistant, messages
+        messages.append({"role": "assistant", "content": final_response})
+        # Note: we do NOT parse/execute tool calls here even if the model still emits them —
+        # parse_with_retry on the caller side will handle any residual parse failures.
+        return final_response, messages
+
     print(f"    [{step_label}] Reached max turns ({max_turns}), returning current result")
     return last_assistant, messages

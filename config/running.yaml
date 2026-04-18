@@ -49,3 +49,4 @@ prompt_config:
   STEP4_SYSTEM: "prompts/step4_system.md"
   STEP4_USER: "prompts/step4_user.md"
   VISIT_SUMMARIZE: "prompts/visit_summarize.md"
+  AGENT_FINAL_TURN: "prompts/agent_final_turn.md"  # 达到 max_turns 仍在工具调用时，追加一轮用此提示词强制产出最终 JSON

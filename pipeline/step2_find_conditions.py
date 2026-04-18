@@ -62,6 +62,7 @@ async def run_step2(
     system_prompt = get_prompt(prompt_cfg["STEP2_SYSTEM"])
     user_template = get_prompt(prompt_cfg["STEP2_USER"])
     visit_summarize_template = get_prompt(prompt_cfg["VISIT_SUMMARIZE"])
+    final_turn_prompt = get_prompt(prompt_cfg["AGENT_FINAL_TURN"])
 
     threshold = pipeline_cfg.get("STEP2_CONDITION_THRESHOLD", 0.8)
 
@@ -98,6 +99,7 @@ async def run_step2(
         max_tokens=max_tokens,
         context_token_limit=context_limit,
         step_label=f"Step2 #{seed_entry['index']}.{entity_idx:02d}",
+        final_turn_prompt=final_turn_prompt,
     )
 
     def _parse_step2(text: str) -> dict:

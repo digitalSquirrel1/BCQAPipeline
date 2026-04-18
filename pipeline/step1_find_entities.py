@@ -57,6 +57,7 @@ async def run_step1(
     system_prompt = get_prompt(prompt_cfg["STEP1_SYSTEM"])
     user_template = get_prompt(prompt_cfg["STEP1_USER"])
     visit_summarize_template = get_prompt(prompt_cfg["VISIT_SUMMARIZE"])
+    final_turn_prompt = get_prompt(prompt_cfg["AGENT_FINAL_TURN"])
 
     max_entities = pipeline_cfg.get("STEP1_MAX_ENTITIES", 10)
 
@@ -91,6 +92,7 @@ async def run_step1(
         max_tokens=max_tokens,
         context_token_limit=context_limit,
         step_label=f"Step1 #{seed_entry['index']}",
+        final_turn_prompt=final_turn_prompt,
     )
 
     def _parse_step1(text: str) -> list[dict]:

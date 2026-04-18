@@ -65,6 +65,7 @@ async def run_step4(
     system_prompt = get_prompt(prompt_cfg["STEP4_SYSTEM"])
     user_template = get_prompt(prompt_cfg["STEP4_USER"])
     visit_summarize_template = get_prompt(prompt_cfg["VISIT_SUMMARIZE"])
+    final_turn_prompt = get_prompt(prompt_cfg["AGENT_FINAL_TURN"])
 
     # Format conditions reference from step2
     conditions_reference = json.dumps(
@@ -103,6 +104,7 @@ async def run_step4(
         max_tokens=max_tokens,
         context_token_limit=context_limit,
         step_label=f"Step4 #{step3_result.get('seed_index')}.{entity_idx:02d}",
+        final_turn_prompt=final_turn_prompt,
     )
 
     def _parse_step4(text: str) -> dict:
