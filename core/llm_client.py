@@ -11,10 +11,12 @@ import os
 import random
 import re
 import ssl
+import threading
 import time
+from collections import deque
 
 import httpx
-from openai import OpenAI, BadRequestError
+from openai import OpenAI, BadRequestError, APIConnectionError
 
 from core.failure_monitor import FailureMonitor
 from core.json_utils import strip_json_fence, clean_json
@@ -33,11 +35,40 @@ class LLMClient:
         proxy: str | None = None,
         api_max_retries: int = 3,
         failure_monitor: FailureMonitor | None = None,
+        recreate_on_conn_errors: int = 5,
+        rebuild_min_interval_sec: float = 15.0,
+        cb_window_sec: float = 60.0,
+        cb_error_rate: float = 0.5,
+        cb_min_calls: int = 20,
+        cb_cooldown_sec: float = 90.0,
     ):
         self.model = model
         self.backend = backend
         self.api_max_retries = api_max_retries
         self.failure_monitor = failure_monitor
+        self._api_key = api_key
+        self._base_url = base_url
+        self._proxy = proxy
+
+        # ── 连接池中毒保护：累计连续 APIConnectionError 达阈值后重建 client ──
+        # 并发很高时，多个线程可能几乎同时越过阈值而各自触发重建。用
+        # _last_rebuild_at + _rebuild_min_interval_sec 合并这段时间内的
+        # 重复触发，避免「连续 APIConnectionError 3/4/5/.../20 次触发重建」
+        # 的重建风暴日志。
+        self._recreate_on_conn_errors = int(recreate_on_conn_errors)
+        self._rebuild_min_interval_sec = float(rebuild_min_interval_sec)
+        self._conn_err_count = 0
+        self._last_rebuild_at: float = 0.0
+        self._client_lock = threading.Lock()
+
+        # ── 熔断器：全局错误率统计 + 冷却窗口 ──
+        self._cb_window_sec = float(cb_window_sec)
+        self._cb_error_rate = float(cb_error_rate)
+        self._cb_min_calls = int(cb_min_calls)
+        self._cb_cooldown_sec = float(cb_cooldown_sec)
+        self._cb_events: deque[tuple[float, bool]] = deque()  # (ts, is_error)
+        self._cb_open_until: float = 0.0
+        self._cb_lock = threading.Lock()
 
         if backend == "anthropic":
             import anthropic
@@ -49,16 +80,105 @@ class LLMClient:
             self._oai = None
         else:
             self._ant = None
-            self._oai = OpenAI(
-                api_key=api_key,
-                base_url=base_url,
-                timeout=60.0,
-                http_client=httpx.Client(
-                    verify=False,
-                    proxy=proxy or None,
-                    timeout=60,
-                ),
-            )
+            self._oai = self._build_oai_client()
+
+    def _build_oai_client(self) -> OpenAI:
+        """构造一个全新的 OpenAI client（含独立 httpx.Client）。"""
+        return OpenAI(
+            api_key=self._api_key,
+            base_url=self._base_url,
+            timeout=60.0,
+            http_client=httpx.Client(
+                verify=False,
+                proxy=self._proxy or None,
+                timeout=60,
+            ),
+        )
+
+    def _rebuild_oai_client(self) -> None:
+        """连续连接错误达阈值时重建 OpenAI client，清空中毒的 keep-alive 连接池。
+
+        当代理/防火墙/中间设备瞬间 RST 掉一批 TCP 连接后，httpx 连接池里会残留
+        「本地以为还活着、对端已单方面关闭」的僵尸连接。后续调用优先复用它们会
+        持续失败。此方法强制替换 client 实例，迫使所有后续请求重新三次握手。
+        """
+        with self._client_lock:
+            now = time.time()
+            if now - self._last_rebuild_at < self._rebuild_min_interval_sec:
+                # 最近刚重建过，合并本次重复触发
+                self._conn_err_count = 0
+                return
+            old = self._oai
+            try:
+                new_client = self._build_oai_client()
+            except Exception as exc:
+                print(
+                    f"  [LLM] 重建客户端失败，保持旧实例: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+                return
+            self._oai = new_client
+            self._conn_err_count = 0
+            self._last_rebuild_at = now
+        try:
+            old.close()  # 锁外关闭，避免 close 阻塞其它调用
+        except Exception:
+            pass
+        print(
+            f"  [LLM] 已重建客户端 (url={self._base_url})，"
+            f"清空可能中毒的 keep-alive 连接池"
+        )
+        self._event_tcp_snapshot("rebuild")
+
+    def _cb_record(self, is_error: bool) -> None:
+        """记录一次 LLM 调用的成败；滑动窗口内错误率过阈值则触发全局熔断。"""
+        if self._cb_cooldown_sec <= 0 or self._cb_error_rate <= 0:
+            return
+        now = time.time()
+        trip_reason: str | None = None
+        with self._cb_lock:
+            self._cb_events.append((now, is_error))
+            cutoff = now - self._cb_window_sec
+            while self._cb_events and self._cb_events[0][0] < cutoff:
+                self._cb_events.popleft()
+            # 已在熔断中 / 样本不足：不触发，但记录已写入
+            if now >= self._cb_open_until and len(self._cb_events) >= self._cb_min_calls:
+                err = sum(1 for _, e in self._cb_events if e)
+                rate = err / len(self._cb_events)
+                if rate >= self._cb_error_rate:
+                    self._cb_open_until = now + self._cb_cooldown_sec
+                    self._cb_events.clear()
+                    print(
+                        f"  [LLM 熔断] 最近 {self._cb_window_sec:.0f}s 内 LLM 错误率 "
+                        f"{rate:.1%} (>= {self._cb_error_rate:.1%})，"
+                        f"全局暂停 LLM 调用 {self._cb_cooldown_sec:.0f}s"
+                    )
+                    trip_reason = f"CB tripped rate={rate:.1%}"
+        # 锁外做 TCP 快照，避免阻塞其它并发调用
+        if trip_reason is not None:
+            self._event_tcp_snapshot(trip_reason)
+
+    def _cb_wait_if_open(self) -> None:
+        """若熔断开启，阻塞到冷却结束再返回。加抖动避免线程同时醒来。"""
+        while True:
+            with self._cb_lock:
+                remaining = self._cb_open_until - time.time()
+            if remaining <= 0:
+                return
+            time.sleep(min(remaining, 2.0) + random.uniform(0, 0.5))
+
+    def _event_tcp_snapshot(self, reason: str) -> None:
+        """客户端重建 / 熔断触发时，打一行当前 TCP 状态到 stdout 以便事件对齐。
+
+        TCPMonitor 可能未启动（配置关闭或导入失败）；静默跳过。
+        """
+        try:
+            from core.tcp_monitor import get_global_monitor
+            mon = get_global_monitor()
+            if mon is not None:
+                mon.snapshot_to_stdout(reason=reason)
+        except Exception:
+            pass
 
     def chat(
         self,
@@ -70,6 +190,8 @@ class LLMClient:
         """Synchronous chat call with built-in retry."""
         if self.failure_monitor is not None:
             self.failure_monitor.ensure_alive()
+        # 熔断器：若全局错误率过高，阻塞到冷却结束再开始新调用
+        self._cb_wait_if_open()
         if self.backend == "anthropic":
             return self._ant_chat(messages, temperature, max_tokens)
         return self._oai_chat(messages, temperature, json_mode, max_tokens)
@@ -94,19 +216,56 @@ class LLMClient:
 
         last_exc: Exception | None = None
         for attempt in range(1, max_retries + 1):
+            # 每次重试前都重新抓取当前 client；若刚被 _rebuild_oai_client
+            # 替换过，这里拿到的就是新实例，不会继续走中毒连接池。
+            with self._client_lock:
+                oai_client = self._oai
+            # 熔断器若在重试期间开启，先等冷却结束
+            self._cb_wait_if_open()
             try:
-                resp = self._oai.chat.completions.create(
+                resp = oai_client.chat.completions.create(
                     model=self.model,
                     messages=messages,
                     **kwargs,
                 )
+                with self._client_lock:
+                    self._conn_err_count = 0
+                self._cb_record(is_error=False)
                 if self.failure_monitor is not None:
                     self.failure_monitor.record_success("llm")
                 return resp.choices[0].message.content
             except BadRequestError:
                 raise
+            except APIConnectionError as exc:
+                # 连接级错误：计入中毒计数，达阈值则重建 client
+                last_exc = exc
+                self._cb_record(is_error=True)
+                with self._client_lock:
+                    self._conn_err_count += 1
+                    n_conn = self._conn_err_count
+                    need_rebuild = (
+                        self._recreate_on_conn_errors > 0
+                        and n_conn >= self._recreate_on_conn_errors
+                    )
+                if need_rebuild:
+                    print(
+                        f"  [LLM] 连续 APIConnectionError {n_conn} 次 "
+                        f"(>= {self._recreate_on_conn_errors})，触发客户端重建"
+                    )
+                    self._rebuild_oai_client()
+                if attempt < max_retries:
+                    print(
+                        f"  [LLM retry {attempt}/{max_retries}] "
+                        f"APIConnectionError: {exc}"
+                    )
+                    self._sleep_before_retry(attempt, retry_delay)
+                else:
+                    print(
+                        f"  [LLM] Failed after {max_retries} retries (conn)"
+                    )
             except Exception as exc:
                 last_exc = exc
+                self._cb_record(is_error=True)
                 if attempt < max_retries:
                     print(f"  [LLM retry {attempt}/{max_retries}] {type(exc).__name__}: {exc}")
                     self._sleep_before_retry(attempt, retry_delay)
@@ -139,13 +298,17 @@ class LLMClient:
 
         last_exc: Exception | None = None
         for attempt in range(1, max_retries + 1):
+            # 熔断器若在重试期间开启，先等冷却结束
+            self._cb_wait_if_open()
             try:
                 resp = self._ant.messages.create(**kwargs)
+                self._cb_record(is_error=False)
                 if self.failure_monitor is not None:
                     self.failure_monitor.record_success("llm")
                 return resp.content[0].text
             except Exception as exc:
                 last_exc = exc
+                self._cb_record(is_error=True)
                 if attempt < max_retries:
                     print(f"  [Anthropic retry {attempt}/{max_retries}] {type(exc).__name__}: {exc}")
                     self._sleep_before_retry(attempt, retry_delay)

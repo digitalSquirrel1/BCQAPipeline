@@ -736,6 +736,11 @@ def main():
         proxy=api_cfg.get("LLM_PROXY"),
         api_max_retries=int(pipeline_cfg.get("LLM_API_MAX_RETRIES", 3)),
         failure_monitor=failure_monitor,
+        recreate_on_conn_errors=int(pipeline_cfg.get("LLM_RECREATE_ON_CONN_ERRORS", 5)),
+        cb_window_sec=float(pipeline_cfg.get("LLM_CB_WINDOW_SEC", 60)),
+        cb_error_rate=float(pipeline_cfg.get("LLM_CB_ERROR_RATE", 0.5)),
+        cb_min_calls=int(pipeline_cfg.get("LLM_CB_MIN_CALLS", 20)),
+        cb_cooldown_sec=float(pipeline_cfg.get("LLM_CB_COOLDOWN_SEC", 90)),
     )
 
     # Initialize web tools with failure monitor
@@ -750,6 +755,16 @@ def main():
     print(f"[Main] Serper/Jina 连续失败阈值: {max_tool_continuous_failure}")
     print(f"[Main] LLM 连续失败阈值: {max_llm_continuous_failure}")
     print(f"[Main] LLM API 最大重试次数: {llm.api_max_retries}")
+    print(
+        f"[Main] LLM 连接池中毒保护: 连续 "
+        f"{pipeline_cfg.get('LLM_RECREATE_ON_CONN_ERRORS', 5)} 次 APIConnectionError 后重建客户端"
+    )
+    print(
+        f"[Main] LLM 熔断器: 窗口 {pipeline_cfg.get('LLM_CB_WINDOW_SEC', 60)}s "
+        f"| 错误率阈值 {pipeline_cfg.get('LLM_CB_ERROR_RATE', 0.5)} "
+        f"| 最少 {pipeline_cfg.get('LLM_CB_MIN_CALLS', 20)} 次 "
+        f"| 冷却 {pipeline_cfg.get('LLM_CB_COOLDOWN_SEC', 90)}s"
+    )
     print(f"[Main] WebTools 模式: {'yibuapi 代理' if web_tools.proxy_mode else '直连'}")
 
     print(f"[Main] Model: {api_cfg.get('LLM_MODEL')}")
@@ -773,6 +788,21 @@ def main():
 
     print(f"[Main] 进度追踪: 快照间隔 {snapshot_interval}s, 图表间隔 {chart_interval}s")
     print(f"[Main] 总任务数: {total_tasks}")
+
+    # ── 启动 TCP 状态监控（用于事后对齐 LLM 爆发时间点的连接池变化） ──
+    tcp_monitor = None
+    if bool(pipeline_cfg.get("TCP_MONITOR_ENABLED", True)):
+        from core.tcp_monitor import TCPMonitor, set_global_monitor
+        tcp_monitor = TCPMonitor(
+            log_path=output_dir / "tcp_monitor.log",
+            interval_sec=float(pipeline_cfg.get("TCP_MONITOR_INTERVAL_SEC", 10)),
+        )
+        tcp_monitor.start()
+        set_global_monitor(tcp_monitor)
+        print(
+            f"[Main] TCP 状态监控已启动: {tcp_monitor.log_path} "
+            f"(每 {tcp_monitor.interval:.0f}s 采样一次)"
+        )
 
     # ── 启动进度追踪线程 ──
     stop_tracker = threading.Event()
@@ -800,6 +830,9 @@ def main():
         # ── 停止进度追踪 ──
         stop_tracker.set()
         tracker_thread.join(timeout=5)
+        # ── 停止 TCP 状态监控 ──
+        if tcp_monitor is not None:
+            tcp_monitor.stop()
 
     if fatal_exc is not None:
         sys.exit(1)

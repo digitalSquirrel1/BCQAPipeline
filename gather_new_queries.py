@@ -196,10 +196,20 @@ def main() -> int:
     entry_dirs = _iter_entry_dirs(output_dir)
     total_entries = len(entry_dirs)
     written = 0
+    skipped_dupes = 0
+    seen_problems: set[str] = set()
 
     with open(target_path, "w", encoding="utf-8") as out_f:
         for idx, entry_dir in enumerate(entry_dirs, start=1):
             for record in _gather_entry_records(entry_dir):
+                problem = record.get("problem")
+                if isinstance(problem, str):
+                    key = problem.strip()
+                    if key:
+                        if key in seen_problems:
+                            skipped_dupes += 1
+                            continue
+                        seen_problems.add(key)
                 out_f.write(json.dumps(record, ensure_ascii=False) + "\n")
                 written += 1
             _print_progress(idx, total_entries, written)
@@ -210,6 +220,7 @@ def main() -> int:
     sys.stdout.write("\n")
     print(f"[Gather] Output: {target_path}")
     print(f"[Gather] Total records written: {written}")
+    print(f"[Gather] Duplicate problems skipped: {skipped_dupes}")
     return 0
 
 

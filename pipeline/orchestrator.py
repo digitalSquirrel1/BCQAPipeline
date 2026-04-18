@@ -200,6 +200,15 @@ async def process_one_entry(
 
     for attempt in range(1, total_attempts + 1):
         try:
+            # 每次 attempt 都从 cached stepN_NN.json 完整重建两个 jsonl,避免
+            # attempt 1 中途失败、attempt 2 重跑时把同一 pair_record 再次 append
+            # 而出现重复条目。step2/3/4 自身有 checkpoint 缓存,重建几乎零开销。
+            # 同时清掉上次进程被硬杀残留的半行。
+            verified_path = task_dir / "new_pairs_verified.jsonl"
+            failed_path = task_dir / "new_pairs_failed.jsonl"
+            verified_path.unlink(missing_ok=True)
+            failed_path.unlink(missing_ok=True)
+
             # Step 1: Find similar entities
             print(f"\n{'='*60}")
             print(f"[Entry {idx}] {topic} | answer: {seed_entry['answer'][:50]}")
@@ -209,8 +218,6 @@ async def process_one_entry(
 
             # Step 2, 3, 4: Process each candidate entity sequentially
             new_pairs_count = 0
-            verified_path = task_dir / "new_pairs_verified.jsonl"
-            failed_path = task_dir / "new_pairs_failed.jsonl"
 
             for ent_idx, entity in enumerate(entities):
                 print(f"  [Entry {idx}] Processing entity {ent_idx}/{len(entities)}: {entity['entity']}")

@@ -8,8 +8,8 @@ api_config:
   LLM_BACKEND: "openai"          # openai | anthropic
 
 web_tools_config:
-  # SERPER_KEY: null
-  # JINA_KEY: null
+  # SERPER_KEY: null # 此时只能写一个url，就是yibu
+  # JINA_KEY: null # 此时只能写一个url，就是yibu
   SERPER_KEY: "36b77e7659c306a2dc35cbd0b7caced8eb21c78f"
   JINA_KEY: "jina_f656e2067bdb4c1d9cbeccff62e017afkLS7-SrPc1nLb5Gi7SHLirFXv6f4"
 
@@ -17,16 +17,16 @@ pipeline_config:
   SEED_CSV: "../data/decoded/browse_comp_test_set_decoded.csv"
   OUTPUT_DIR: "../output"
   MAX_ENTRY_CONCURRENCY: 80       # 同时处理几条种子数据
-  MAX_LLM_CONCURRENCY: 90        # LLM 调用全局并发上限
+  MAX_LLM_CONCURRENCY: 100        # LLM 调用全局并发上限
   MAX_SEARCH_CONCURRENCY: 100     # Serper API 全局并发上限
   MAX_VISIT_CONCURRENCY: 10       # Jina Reader 全局并发上限
-  THREAD_POOL_SIZE: 256           # asyncio 默认线程池大小（所有 to_thread 调用共享）；
+  THREAD_POOL_SIZE: 300           # asyncio 默认线程池大小（所有 to_thread 调用共享）；
                                   # 必须 >= MAX_LLM_CONCURRENCY + MAX_SEARCH_CONCURRENCY + MAX_VISIT_CONCURRENCY，
                                   # 否则上述信号量实际被线程池挤占而失效
   STEP1_MAX_TURNS: 10            # Step1 Agent 最大交互轮次
   STEP2_MAX_TURNS: 12            # Step2 Agent 最大交互轮次
   STEP4_MAX_TURNS: 10            # Step4 校验 Agent 最大交互轮次
-  STEP1_MAX_ENTITIES: 10         # 每条种子最多找多少相似实体
+  STEP1_MAX_ENTITIES: 6         # 每条种子最多找多少相似实体
   STEP1_MIN_ENTITIES: 3         # 每条种子最少的相似实体数；续跑时若 done.marker 已存在但实体不足会触发补写，首次运行也会校验；设为 0 关闭
   STEP1_EXTEND_MAX_ROUNDS: 3    # step1 内部补写循环最多跑几轮 agent-loop（含首轮）
   STEP2_CONDITION_THRESHOLD: 0.7 # 条件匹配率阈值（>=80%算有效）
@@ -36,7 +36,28 @@ pipeline_config:
   ENTRY_MAX_RETRIES: 2           # entry 级瞬时异常的最大重试次数
   LLM_API_MAX_RETRIES: 3         # 单次 LLM API 调用的最大重试次数
   MAX_TOOL_CONTINUOUS_FAILURE: 20 # Serper/Jina 接口连续失败多少次后终止整个管线
-  MAX_LLM_CONTINUOUS_FAILURE: 30 # LLM 接口连续失败多少次后终止整个管线
+  MAX_LLM_CONTINUOUS_FAILURE: 20 # LLM 接口连续失败多少次后终止整个管线
+  # —— 连接池中毒保护 ——
+  # 累计连续 N 次 APIConnectionError 后，原地重建 OpenAI/httpx 客户端
+  # 以清空可能被 RST 污染的 keep-alive 连接池。
+  # 只计连接级错误，不含 BadRequest/RateLimit；任意一次成功即清零。
+  # 设为 0 或负值则关闭该保护。
+  LLM_RECREATE_ON_CONN_ERRORS: 3
+  # —— LLM 熔断器 ——
+  # 当滑动窗口内 LLM 错误率超过阈值时，全局暂停所有 LLM 调用一段时间，
+  # 让外部网络/代理/服务端从瞬时抖动中恢复，避免重试风暴进一步打爆本地
+  # 连接池或让情况继续恶化。熔断冷却结束后自动放行。熔断器：60s 窗口内≥20 次调用且错误率≥50% 时，全局暂停 30s。
+  LLM_CB_WINDOW_SEC: 60          # 错误率统计的滑动窗口长度（秒）
+  LLM_CB_ERROR_RATE: 0.5         # 触发熔断的错误率阈值（0-1，>= 时触发）
+  LLM_CB_MIN_CALLS: 20           # 窗口内调用数至少达到该值才判定（防抖）
+  LLM_CB_COOLDOWN_SEC: 30        # 熔断后暂停多少秒再放行；设为 0 关闭熔断
+  # —— TCP 连接状态监控 ——
+  # 后台线程周期性调用 netstat -an，把全机 TCP 状态分布（ESTABLISHED /
+  # TIME_WAIT / CLOSE_WAIT 等）记到 output/tcp_monitor.log，用来事后对齐
+  # LLM 爆发时间点前后的连接池变化，判定是端口耗尽还是连接池中毒。
+  # 同时在 LLM 客户端重建 / 熔断触发时同步打一行当前 TCP 状态到 stdout。
+  TCP_MONITOR_ENABLED: true
+  TCP_MONITOR_INTERVAL_SEC: 10   # 采样间隔（秒）；越小越能抓到瞬时爆发，但开销略增
   PROGRESS_SNAPSHOT_INTERVAL: 60  # 进度追踪：每隔多少秒记录一行到 jsonl（默认 60s）
   PROGRESS_CHART_INTERVAL: 300    # 进度追踪：每隔多少秒更新 HTML 图表（默认 300s）
 
