@@ -93,19 +93,9 @@ class LLMClient:
         if self.failure_monitor is not None:
             self.failure_monitor.ensure_alive()
         idx = self._pick_index()
-        # 记录本次挑选的 endpoint，供调用方在结束后读取（单线程/同步调用安全）。
-        self._last_idx = idx
         if self.backend == "anthropic":
-            return self._ant_chat(idx, self._ant_clients[idx], messages, temperature, max_tokens)
-        return self._oai_chat(idx, self._oai_clients[idx], messages, temperature, json_mode, max_tokens)
-
-    @property
-    def last_endpoint(self) -> tuple[int, str] | None:
-        """返回最近一次 chat() 调用挑选的 (idx, base_url)；尚未调用则返回 None。"""
-        idx = getattr(self, "_last_idx", None)
-        if idx is None:
-            return None
-        return idx, self._base_urls[idx]
+            return self._ant_chat(self._ant_clients[idx], messages, temperature, max_tokens)
+        return self._oai_chat(self._oai_clients[idx], messages, temperature, json_mode, max_tokens)
 
     def _sleep_before_retry(self, attempt: int, base_delay: float) -> None:
         backoff = base_delay * (2 ** (attempt - 1))
@@ -113,7 +103,6 @@ class LLMClient:
 
     def _oai_chat(
         self,
-        idx: int,
         oai_client: OpenAI,
         messages: list,
         temperature: float,
@@ -123,7 +112,6 @@ class LLMClient:
         retry_delay: float = 2.0,
     ) -> str:
         max_retries = max_retries or self.api_max_retries
-        endpoint_tag = f"idx={idx} url={self._base_urls[idx]}"
         kwargs: dict = dict(temperature=temperature, max_tokens=max_tokens)
         if json_mode:
             kwargs["response_format"] = {"type": "json_object"}
@@ -137,28 +125,24 @@ class LLMClient:
                     **kwargs,
                 )
                 if self.failure_monitor is not None:
-                    self.failure_monitor.record_success("llm", sub=str(idx))
+                    self.failure_monitor.record_success("llm")
                 return resp.choices[0].message.content
             except BadRequestError:
                 raise
             except Exception as exc:
                 last_exc = exc
                 if attempt < max_retries:
-                    print(
-                        f"  [LLM retry {attempt}/{max_retries}] [{endpoint_tag}] "
-                        f"{type(exc).__name__}: {exc}"
-                    )
+                    print(f"  [LLM retry {attempt}/{max_retries}] {type(exc).__name__}: {exc}")
                     self._sleep_before_retry(attempt, retry_delay)
                 else:
-                    print(f"  [LLM] [{endpoint_tag}] Failed after {max_retries} retries")
+                    print(f"  [LLM] Failed after {max_retries} retries")
 
         if self.failure_monitor is not None:
-            self.failure_monitor.record_failure("llm", sub=str(idx))
+            self.failure_monitor.record_failure("llm")
         raise last_exc
 
     def _ant_chat(
         self,
-        idx: int,
         ant_client,
         messages: list,
         temperature: float,
@@ -167,7 +151,6 @@ class LLMClient:
         retry_delay: float = 2.0,
     ) -> str:
         max_retries = max_retries or self.api_max_retries
-        endpoint_tag = f"idx={idx} url={self._base_urls[idx]}"
         sys_msg = next((m["content"] for m in messages if m["role"] == "system"), "")
         user_msgs = [m for m in messages if m["role"] != "system"]
         kwargs = dict(
@@ -184,21 +167,18 @@ class LLMClient:
             try:
                 resp = ant_client.messages.create(**kwargs)
                 if self.failure_monitor is not None:
-                    self.failure_monitor.record_success("llm", sub=str(idx))
+                    self.failure_monitor.record_success("llm")
                 return resp.content[0].text
             except Exception as exc:
                 last_exc = exc
                 if attempt < max_retries:
-                    print(
-                        f"  [Anthropic retry {attempt}/{max_retries}] [{endpoint_tag}] "
-                        f"{type(exc).__name__}: {exc}"
-                    )
+                    print(f"  [Anthropic retry {attempt}/{max_retries}] {type(exc).__name__}: {exc}")
                     self._sleep_before_retry(attempt, retry_delay)
                 else:
-                    print(f"  [Anthropic] [{endpoint_tag}] Failed after {max_retries} retries")
+                    print(f"  [Anthropic] Failed after {max_retries} retries")
 
         if self.failure_monitor is not None:
-            self.failure_monitor.record_failure("llm", sub=str(idx))
+            self.failure_monitor.record_failure("llm")
         raise last_exc
 
     def generate(

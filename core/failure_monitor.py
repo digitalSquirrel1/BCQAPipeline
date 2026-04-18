@@ -13,9 +13,6 @@ failure_monitor.py — 外部工具接口连续失败监控
     ``asyncio.to_thread`` 并发调用，因此用 ``threading.Lock`` 保护计数器。
   - ``record_success`` 清零该工具计数器；``record_failure`` 自增并在达到
     阈值时抛异常。任意成功都会重置「连续失败」计数。
-  - 支持 ``sub`` 子标识把同一 tool 拆成多个独立计数器（例如 LLM 有多个
-    endpoint index）。同一 ``(tool, sub)`` 的成功才会清零对应计数；
-    其它 sub 的成功/失败互不影响，阈值仍用 ``tool`` 级别配置。
   - 一旦进入致命状态，``ensure_alive`` 会让后续所有调用立即失败，避免在
     asyncio 取消 pending task 之前继续无效请求。
 """
@@ -46,8 +43,7 @@ class FailureMonitor:
             )
         self._max = max_continuous_failure
         self._per_tool_thresholds = dict(per_tool_thresholds or {})
-        # 计数器 key = (tool_name, sub)；sub=None 表示该 tool 不拆分子计数。
-        self._counters: dict[tuple[str, str | None], int] = {}
+        self._counters: dict[str, int] = {}
         self._fatal: bool = False
         self._fatal_reason: str = ""
         self._lock = threading.Lock()
@@ -66,30 +62,21 @@ class FailureMonitor:
                 f"管线已进入致命状态，拒绝新的工具调用: {self._fatal_reason}"
             )
 
-    def record_success(self, tool_name: str, sub: str | None = None) -> None:
-        """调用成功：(tool_name, sub) 对应的连续失败计数清零。
-
-        注意：只清零本 sub 自己的计数，不影响同 tool 下其它 sub 的计数。
-        例如 llm idx=1 成功不会重置 llm idx=0 的累计失败数。
-        """
+    def record_success(self, tool_name: str) -> None:
+        """调用成功：该工具的连续失败计数清零。"""
         with self._lock:
-            self._counters[(tool_name, sub)] = 0
+            self._counters[tool_name] = 0
 
-    def record_failure(self, tool_name: str, sub: str | None = None) -> None:
-        """调用失败：累加 (tool_name, sub) 的计数；达到阈值时抛 ``ToolFailureFatal``。
-
-        阈值仍按 ``tool_name`` 级别取：任意一个 sub 的连续失败数独立触发熔断。
-        """
+    def record_failure(self, tool_name: str) -> None:
+        """调用失败：累加计数；达到阈值时抛出 ``ToolFailureFatal``。"""
         with self._lock:
-            key = (tool_name, sub)
-            n = self._counters.get(key, 0) + 1
-            self._counters[key] = n
+            n = self._counters.get(tool_name, 0) + 1
+            self._counters[tool_name] = n
             threshold = self.threshold_for(tool_name)
             if n >= threshold:
                 self._fatal = True
-                sub_tag = f" [sub={sub}]" if sub is not None else ""
                 self._fatal_reason = (
-                    f"{tool_name}{sub_tag} 连续失败 {n} 次 "
+                    f"{tool_name} 连续失败 {n} 次 "
                     f"(>= threshold={threshold})"
                 )
                 raise ToolFailureFatal(self._fatal_reason)
