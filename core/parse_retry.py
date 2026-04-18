@@ -114,3 +114,31 @@ def make_messages_regenerate_fn(
         return new_response
 
     return regenerate
+
+
+def make_messages_regenerate_async_fn(
+    messages: list[dict],
+    llm,
+    llm_semaphore: asyncio.Semaphore,
+    temperature: float = 0.3,
+    max_tokens: int = 16384,
+) -> Callable[[str, str], Awaitable[str]]:
+    """Async variant of message-based regenerate function."""
+
+    async def regenerate(prev_response: str, error_msg: str) -> str:
+        if (not messages
+                or messages[-1].get("role") != "assistant"
+                or messages[-1].get("content") != prev_response):
+            messages.append({"role": "assistant", "content": prev_response})
+        messages.append({
+            "role": "user",
+            "content": build_retry_prompt(error_msg),
+        })
+        async with llm_semaphore:
+            new_response = await llm.chat_async(
+                messages, temperature, False, max_tokens,
+            )
+        messages.append({"role": "assistant", "content": new_response})
+        return new_response
+
+    return regenerate

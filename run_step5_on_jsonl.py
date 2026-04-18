@@ -1,12 +1,8 @@
 # -*- coding: utf-8 -*-
 """
 Run Step5 paraphrasing prompt over an existing JSONL file.
-
-Example:
-    python run_step5_on_jsonl.py --input D:\\PythonProject\\browsecomp_train_data\\new_queries_gather.jsonl
 """
 
-import argparse
 import asyncio
 import json
 import os
@@ -17,37 +13,12 @@ from config.config_loader import load_config, get_prompt
 from core.failure_monitor import FailureMonitor
 from core.json_utils import extract_and_parse
 from core.llm_client import LLMClient
-from core.parse_retry import make_messages_regenerate_fn, parse_with_retry
+from core.parse_retry import make_messages_regenerate_async_fn, parse_with_retry
 
 
-def _build_argparser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Paraphrase the `problem` field in a JSONL file using the Step5 prompt.",
-    )
-    parser.add_argument(
-        "--config",
-        type=str,
-        default=None,
-        help="Path to YAML config file (default: config/running.yaml)",
-    )
-    parser.add_argument(
-        "--input",
-        type=str,
-        required=True,
-        help="Input JSONL path.",
-    )
-    parser.add_argument(
-        "--output",
-        type=str,
-        default=None,
-        help="Output JSONL path. Default: add `_para` before the suffix.",
-    )
-    return parser
-
-
-def _derive_output_path(input_path: Path, output_arg: str | None) -> Path:
-    if output_arg:
-        return Path(output_arg)
+def _derive_output_path(input_path: Path, output_path: str | None) -> Path:
+    if output_path:
+        return Path(output_path)
     return input_path.with_name(f"{input_path.stem}_para{input_path.suffix}")
 
 
@@ -66,13 +37,33 @@ def _iter_jsonl(path: Path):
             yield line_no, record
 
 
+def _record_resume_key(record: dict, line_no: int) -> str:
+    """Build a stable key for resume/skip detection."""
+    ori_problem = record.get("ori_problem")
+    if isinstance(ori_problem, str) and ori_problem.strip():
+        return ori_problem.strip()
+    problem = record.get("problem")
+    if isinstance(problem, str) and problem.strip():
+        return problem.strip()
+    raise ValueError(f"Line {line_no} missing non-empty `problem`/`ori_problem` for resume key")
+
+
+def _load_completed_keys(path: Path) -> set[str]:
+    if not path.exists():
+        return set()
+    completed: set[str] = set()
+    for line_no, record in _iter_jsonl(path):
+        completed.add(_record_resume_key(record, line_no))
+    return completed
+
+
 async def _paraphrase_record(
     record: dict,
     line_no: int,
     llm,
     llm_semaphore: asyncio.Semaphore,
     config: dict,
-) -> tuple[int, dict]:
+) -> tuple[int, str, dict]:
     problem = record.get("problem")
     if not isinstance(problem, str) or not problem.strip():
         raise ValueError(f"Line {line_no} missing non-empty `problem`")
@@ -112,9 +103,7 @@ async def _paraphrase_record(
 
     max_tokens = pipeline_cfg.get("LLM_MAX_TOKENS", 16384)
     async with llm_semaphore:
-        response = await asyncio.to_thread(
-            llm.chat, messages, 0.3, False, max_tokens,
-        )
+        response = await llm.chat_async(messages, 0.3, False, max_tokens)
     messages.append({"role": "assistant", "content": response})
 
     def _parse_step5(text: str) -> dict:
@@ -129,7 +118,7 @@ async def _paraphrase_record(
         return parsed
 
     max_parse_retries = pipeline_cfg.get("LLM_PARSE_MAX_RETRIES", 3)
-    regenerate = make_messages_regenerate_fn(
+    regenerate = make_messages_regenerate_async_fn(
         messages, llm, llm_semaphore,
         temperature=0.2, max_tokens=max_tokens,
     )
@@ -142,12 +131,16 @@ async def _paraphrase_record(
     updated = dict(record)
     updated["problem"] = result["paraphrased_problem"].strip()
     updated.setdefault("ori_problem", problem)
-    return line_no, updated
+    return line_no, _record_resume_key(record, line_no), updated
 
 
-async def _run(args: argparse.Namespace) -> int:
-    if args.config:
-        os.environ["BC_PIPELINE_CONFIG_PATH"] = args.config
+async def _run(
+    input_path_str: str,
+    output_path_str: str | None = None,
+    config_path_str: str | None = None,
+) -> int:
+    if config_path_str:
+        os.environ["BC_PIPELINE_CONFIG_PATH"] = config_path_str
 
     config = load_config()
     api_cfg = config.get("api_config", {})
@@ -166,6 +159,8 @@ async def _run(args: argparse.Namespace) -> int:
         backend=api_cfg.get("LLM_BACKEND", "openai"),
         proxy=api_cfg.get("LLM_PROXY"),
         api_max_retries=int(pipeline_cfg.get("LLM_API_MAX_RETRIES", 3)),
+        http_max_connections=int(pipeline_cfg.get("MAX_LLM_CONCURRENCY", 1)),
+        http_max_keepalive_connections=int(pipeline_cfg.get("MAX_LLM_CONCURRENCY", 1)),
         failure_monitor=failure_monitor,
         recreate_on_conn_errors=int(pipeline_cfg.get("LLM_RECREATE_ON_CONN_ERRORS", 5)),
         cb_window_sec=float(pipeline_cfg.get("LLM_CB_WINDOW_SEC", 60)),
@@ -173,18 +168,40 @@ async def _run(args: argparse.Namespace) -> int:
         cb_min_calls=int(pipeline_cfg.get("LLM_CB_MIN_CALLS", 20)),
         cb_cooldown_sec=float(pipeline_cfg.get("LLM_CB_COOLDOWN_SEC", 90)),
     )
-
-    input_path = Path(args.input)
-    if not input_path.exists():
-        raise FileNotFoundError(f"Input JSONL not found: {input_path}")
-    output_path = _derive_output_path(input_path, args.output)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
     llm_concurrency = int(pipeline_cfg.get("MAX_LLM_CONCURRENCY", 1))
     if llm_concurrency <= 0:
         raise ValueError(f"MAX_LLM_CONCURRENCY must be positive, got {llm_concurrency}")
+
+    input_path = Path(input_path_str)
+    if not input_path.exists():
+        raise FileNotFoundError(f"Input JSONL not found: {input_path}")
+    output_path = _derive_output_path(input_path, output_path_str)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    completed_keys = _load_completed_keys(output_path)
+
     llm_semaphore = asyncio.Semaphore(llm_concurrency)
-    record_iter = iter(_iter_jsonl(input_path))
+    input_records = list(_iter_jsonl(input_path))
+    skipped_records: list[tuple[int, dict]] = []
+    pending_records: list[tuple[int, dict]] = []
+    for line_no, record in input_records:
+        key = _record_resume_key(record, line_no)
+        if key in completed_keys:
+            skipped_records.append((line_no, record))
+        else:
+            pending_records.append((line_no, record))
+
+    print(f"[Step5 JSONL] Skipped existing: {len(skipped_records)}")
+    if skipped_records:
+        skipped_preview = ", ".join(str(line_no) for line_no, _ in skipped_records[:20])
+        suffix = " ..." if len(skipped_records) > 20 else ""
+        print(f"[Step5 JSONL] Skipped line numbers: {skipped_preview}{suffix}")
+    print(f"[Step5 JSONL] Pending: {len(pending_records)}")
+    if pending_records:
+        pending_preview = ", ".join(str(line_no) for line_no, _ in pending_records[:20])
+        suffix = " ..." if len(pending_records) > 20 else ""
+        print(f"[Step5 JSONL] Pending line numbers: {pending_preview}{suffix}")
+
+    record_iter = iter(pending_records)
     pending: set[asyncio.Task] = set()
     count = 0
 
@@ -204,14 +221,14 @@ async def _run(args: argparse.Namespace) -> int:
         if not _schedule_next():
             break
 
-    with open(output_path, "w", encoding="utf-8") as out_f:
+    with open(output_path, "a", encoding="utf-8") as out_f:
         while pending:
             done, pending = await asyncio.wait(
                 pending, return_when=asyncio.FIRST_COMPLETED
             )
             for task in done:
                 try:
-                    line_no, updated = task.result()
+                    line_no, record_key, updated = task.result()
                 except Exception:
                     for pending_task in pending:
                         pending_task.cancel()
@@ -220,6 +237,7 @@ async def _run(args: argparse.Namespace) -> int:
                     raise
                 out_f.write(json.dumps(updated, ensure_ascii=False) + "\n")
                 out_f.flush()
+                completed_keys.add(record_key)
                 count += 1
                 print(f"[Step5 JSONL] {count} lines processed (latest line {line_no})")
                 _schedule_next()
@@ -235,9 +253,16 @@ def main() -> int:
     if sys.platform == "win32":
         sys.stdout.reconfigure(encoding="utf-8")
         sys.stderr.reconfigure(encoding="utf-8")
-    args = _build_argparser().parse_args()
-    return asyncio.run(_run(args))
+    config_path = globals().get("CONFIG_PATH")
+    input_path = globals().get("INPUT_PATH")
+    output_path = globals().get("OUTPUT_PATH")
+    if not input_path:
+        raise ValueError("INPUT_PATH must be configured in the __main__ block")
+    return asyncio.run(_run(input_path, output_path, config_path))
 
 
 if __name__ == "__main__":
+    CONFIG_PATH = None
+    INPUT_PATH = r"D:\PythonProject\browsecomp_train_data\new_queries_gather.jsonl"
+    OUTPUT_PATH = None
     raise SystemExit(main())
