@@ -32,7 +32,11 @@ def check_llm_connection(
     prompt: str = "请用一句话回复：连接测试成功。",
     max_retries: int = 2,
 ) -> dict:
-    """Single-shot LLM connectivity check."""
+    """Single-shot LLM connectivity check.
+
+    返回结果里额外带 `endpoint` 字段 (idx, base_url)，记录本次实际挑到的
+    LLM 端点，调用方可据此打印命中哪个 URL/KEY。
+    """
     client, _ = _build_client()
     try:
         reply = client.chat(
@@ -46,8 +50,10 @@ def check_llm_connection(
             "http_status": None,
             "summary": f"{type(exc).__name__}: {exc}",
             "raw_excerpt": "",
+            "endpoint": client.last_endpoint,
         }
 
+    endpoint = client.last_endpoint
     reply = (reply or "").strip()
     if not reply:
         return {
@@ -55,6 +61,7 @@ def check_llm_connection(
             "http_status": None,
             "summary": "LLM returned empty response",
             "raw_excerpt": "",
+            "endpoint": endpoint,
         }
 
     lowered = reply.lower()
@@ -64,6 +71,7 @@ def check_llm_connection(
             "http_status": None,
             "summary": "LLM returned auth/quota related message",
             "raw_excerpt": reply[:500],
+            "endpoint": endpoint,
         }
 
     return {
@@ -71,6 +79,7 @@ def check_llm_connection(
         "http_status": 200,
         "summary": "LLM returned non-empty response",
         "raw_excerpt": reply[:500],
+        "endpoint": endpoint,
     }
 
 
@@ -94,12 +103,16 @@ def main() -> int:
     for i in range(1, EVAL_COUNT + 1):
         print(f"[{i:02d}/{EVAL_COUNT}] ", end="", flush=True)
         result = check_llm_connection(prompt="你叫什么名字？", max_retries=5)
+        endpoint = result.get("endpoint")
+        ep_tag = (
+            f"[idx={endpoint[0]} url={endpoint[1]}]" if endpoint else "[idx=? url=?]"
+        )
         if result["status"] == "ok":
             successes += 1
             short = result["raw_excerpt"][:60].replace("\n", " ")
-            print(f"PASS  {short!r}")
+            print(f"PASS  {ep_tag}  {short!r}")
         else:
-            print(f"FAIL  {result['summary']}")
+            print(f"FAIL  {ep_tag}  {result['summary']}")
 
     print("=" * 60)
     print(f"Success: {successes}/{EVAL_COUNT}  ({successes / EVAL_COUNT * 100:.1f}%)")
