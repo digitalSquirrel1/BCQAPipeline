@@ -40,6 +40,33 @@ def build_retry_prompt(error_msg: str, max_len: int = 500) -> str:
     return RETRY_PROMPT_TEMPLATE.format(error=error_msg)
 
 
+def _log_parse_failure(
+    step_label: str,
+    attempt_idx: int,
+    total_attempts: int,
+    error_msg: str,
+    response: str,
+    head_chars: int = 500,
+    tail_chars: int = 500,
+) -> None:
+    """统一打印一次 parse 失败：错误摘要 + 模型输出头尾预览。"""
+    err_preview = error_msg.replace("\n", " ")[:200]
+    resp_len = len(response) if isinstance(response, str) else -1
+    print(
+        f"    [{step_label}] 输出解析失败 "
+        f"({attempt_idx}/{total_attempts}): {err_preview}"
+    )
+    print(f"      [模型输出长度] {resp_len} 字符")
+    if not isinstance(response, str):
+        print(f"      [模型输出非字符串] type={type(response).__name__}")
+        return
+    if resp_len <= head_chars + tail_chars:
+        print(f"      [模型输出全文]\n{response}")
+    else:
+        print(f"      [模型输出前{head_chars}字]\n{response[:head_chars]}")
+        print(f"      [模型输出后{tail_chars}字]\n{response[-tail_chars:]}")
+
+
 async def parse_with_retry(
     initial_response: str,
     parse_fn: Callable[[str], Any],
@@ -67,11 +94,19 @@ async def parse_with_retry(
             return parse_fn(response)
         except ValueError as e:
             last_error = e
-            err_preview = str(e).replace("\n", " ")[:200]
-            print(f"    [{step_label}] 输出解析失败 "
-                  f"({attempt + 1}/{total_attempts}): {err_preview}")
+            _log_parse_failure(
+                step_label, attempt + 1, total_attempts, str(e), response,
+            )
             if attempt >= max_retries:
+                print(
+                    f"    [{step_label}] 已用尽 {total_attempts} 次尝试（含 "
+                    f"{max_retries} 次重新生成），放弃解析"
+                )
                 break
+            print(
+                f"    [{step_label}] 触发重新生成 "
+                f"(retry {attempt + 1}/{max_retries})"
+            )
             try:
                 response = await regenerate_fn(response, str(e))
             except Exception as regen_exc:
@@ -116,16 +151,63 @@ def make_messages_regenerate_fn(
     return regenerate
 
 
-def make_messages_regenerate_async_fn(
+def parse_with_retry_sync(
+    initial_response: str,
+    parse_fn: Callable[[str], Any],
+    regenerate_fn: Callable[[str, str], str],
+    max_retries: int = 3,
+    step_label: str = "",
+) -> Any:
+    """Sync 版 parse_with_retry。
+
+    用于 ThreadPoolExecutor 模式下的 per-line 处理（例如 run_step5_on_jsonl.py）。
+    regenerate_fn 是同步的 (prev_response, error_msg) -> new_response。
+    """
+    response = initial_response
+    last_error: Exception | None = None
+    total_attempts = max_retries + 1
+    for attempt in range(total_attempts):
+        try:
+            return parse_fn(response)
+        except ValueError as e:
+            last_error = e
+            _log_parse_failure(
+                step_label, attempt + 1, total_attempts, str(e), response,
+            )
+            if attempt >= max_retries:
+                print(
+                    f"    [{step_label}] 已用尽 {total_attempts} 次尝试（含 "
+                    f"{max_retries} 次重新生成），放弃解析"
+                )
+                break
+            print(
+                f"    [{step_label}] 触发重新生成 "
+                f"(retry {attempt + 1}/{max_retries})"
+            )
+            try:
+                response = regenerate_fn(response, str(e))
+            except Exception as regen_exc:
+                print(f"    [{step_label}] 重新生成失败: "
+                      f"{type(regen_exc).__name__}: {regen_exc}")
+                raise
+    assert last_error is not None
+    raise last_error
+
+
+def make_messages_regenerate_sync_fn(
     messages: list[dict],
     llm,
-    llm_semaphore: asyncio.Semaphore,
     temperature: float = 0.3,
     max_tokens: int = 16384,
-) -> Callable[[str, str], Awaitable[str]]:
-    """Async variant of message-based regenerate function."""
+) -> Callable[[str, str], str]:
+    """Sync 版 regenerate_fn 构造器（配合 parse_with_retry_sync）。
 
-    async def regenerate(prev_response: str, error_msg: str) -> str:
+    与 async 版区别：
+    - 不接 asyncio.Semaphore（ThreadPoolExecutor 的 max_workers 本身就是并发上限）
+    - 直接 ``llm.chat(...)``，不走 ``asyncio.to_thread``
+    """
+
+    def regenerate(prev_response: str, error_msg: str) -> str:
         if (not messages
                 or messages[-1].get("role") != "assistant"
                 or messages[-1].get("content") != prev_response):
@@ -134,10 +216,7 @@ def make_messages_regenerate_async_fn(
             "role": "user",
             "content": build_retry_prompt(error_msg),
         })
-        async with llm_semaphore:
-            new_response = await llm.chat_async(
-                messages, temperature, False, max_tokens,
-            )
+        new_response = llm.chat(messages, temperature, False, max_tokens)
         messages.append({"role": "assistant", "content": new_response})
         return new_response
 

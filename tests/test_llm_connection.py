@@ -18,12 +18,15 @@ EVAL_COUNT = 10
 def _build_client() -> tuple[LLMClient, dict]:
     cfg = load_config()
     api_cfg = cfg.get("api_config", {})
+    pipeline_cfg = cfg.get("pipeline_config", {})
     client = LLMClient(
         api_key=api_cfg.get("LLM_API_KEY", ""),
         base_url=api_cfg.get("LLM_BASE_URL", ""),
         model=api_cfg.get("LLM_MODEL", "gpt-4o"),
         backend=api_cfg.get("LLM_BACKEND", "openai"),
         proxy=api_cfg.get("LLM_PROXY"),
+        http_max_connections=int(pipeline_cfg.get("MAX_LLM_CONCURRENCY", 120)),
+        http_max_keepalive_connections=int(pipeline_cfg.get("LLM_MAX_KEEPALIVE_CONNECTIONS", 20)),
     )
     return client, api_cfg
 

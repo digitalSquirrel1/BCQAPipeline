@@ -744,12 +744,10 @@ def main():
         backend=api_cfg.get("LLM_BACKEND", "openai"),
         proxy=api_cfg.get("LLM_PROXY"),
         api_max_retries=int(pipeline_cfg.get("LLM_API_MAX_RETRIES", 3)),
+        http_max_connections=int(pipeline_cfg.get("MAX_LLM_CONCURRENCY", 120)),
+        http_max_keepalive_connections=int(pipeline_cfg.get("LLM_MAX_KEEPALIVE_CONNECTIONS", 20)),
         failure_monitor=failure_monitor,
         recreate_on_conn_errors=int(pipeline_cfg.get("LLM_RECREATE_ON_CONN_ERRORS", 5)),
-        cb_window_sec=float(pipeline_cfg.get("LLM_CB_WINDOW_SEC", 60)),
-        cb_error_rate=float(pipeline_cfg.get("LLM_CB_ERROR_RATE", 0.5)),
-        cb_min_calls=int(pipeline_cfg.get("LLM_CB_MIN_CALLS", 20)),
-        cb_cooldown_sec=float(pipeline_cfg.get("LLM_CB_COOLDOWN_SEC", 90)),
     )
 
     # Initialize web tools with failure monitor
@@ -769,10 +767,9 @@ def main():
         f"{pipeline_cfg.get('LLM_RECREATE_ON_CONN_ERRORS', 5)} 次 APIConnectionError 后重建客户端"
     )
     print(
-        f"[Main] LLM 熔断器: 窗口 {pipeline_cfg.get('LLM_CB_WINDOW_SEC', 60)}s "
-        f"| 错误率阈值 {pipeline_cfg.get('LLM_CB_ERROR_RATE', 0.5)} "
-        f"| 最少 {pipeline_cfg.get('LLM_CB_MIN_CALLS', 20)} 次 "
-        f"| 冷却 {pipeline_cfg.get('LLM_CB_COOLDOWN_SEC', 90)}s"
+        f"[Main] LLM keep-alive 上限: "
+        f"{pipeline_cfg.get('LLM_MAX_KEEPALIVE_CONNECTIONS', 20)} "
+        f"(max_connections={pipeline_cfg.get('MAX_LLM_CONCURRENCY', 120)})"
     )
     print(f"[Main] WebTools 模式: {'yibuapi 代理' if web_tools.proxy_mode else '直连'}")
 
