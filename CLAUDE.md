@@ -14,6 +14,7 @@ Synthesize browsecomp-like QA pairs by entity substitution + condition migration
 3. **Explicit error handling**: Raise errors and abort. No silent degradation or error suppression unless explicitly stated otherwise.
 4. **Relative path resolution**: All relative paths are resolved relative to `bc_data_pipeline/` (the project root, i.e., `Path(__file__).resolve().parent` from any top-level script).
 5. **JSON output markers**: When prompting models to output JSON, use `<<<JSON_START>>>` and `<<<JSON_END>>>` markers.
+5.1. **No `\u` escapes in JSON prompts**: Any prompt that asks the model to output JSON must explicitly forbid `\uXXXX` Unicode escapes and require non-ASCII characters (including Chinese) to be written as literal characters. Models often emit malformed half-escapes like `\u52勒芒` that break JSON parsing.
 6. **Commit messages**: (1) Commit messages must be detailed and informative. New features should describe important implementation details. (2) Write commit messages in Chinese by default. (3) Add one of "feat/fix/docs/..." as prefix of commit message. (4)Root git directory is `bc_data_pipeline/`.
 7. **Configuration priority**: `config/running.yaml` first, then argparse overrides.
 8. **Incremental writes**: Write each result immediately. Maintain progress checkpoints for resumption.

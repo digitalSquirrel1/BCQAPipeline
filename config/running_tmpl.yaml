@@ -1,0 +1,86 @@
+api_config:
+  # LLM_API_KEY / LLM_BASE_URL 必须是等长的 list；每次调用 LLM/代理接口前随机
+  # 挑同一索引的 (key, url) 组合，以分散单接口并发限制。
+  LLM_API_KEY:
+    - "sk-xxx"
+    # - "sk-xxx" # 2604, az from tianyi
+  LLM_BASE_URL:
+    - "https://xxx.com/v1"
+    # - "https://az.xxx.com/v1"
+  LLM_MODEL: "gemini-3-flash-preview"
+  LLM_PROXY: null
+  LLM_BACKEND: "openai"          # openai | anthropic
+
+web_tools_config:
+  SERPER_KEY: null # 这个没钱了
+  JINA_KEY: null # 此时只能写一个url，就是yibu
+  # SERPER_KEY: "xxx"
+  # JINA_KEY: "jina_fxxx"
+
+pipeline_config:
+  SEED_CSV: "../data/decoded/browse_comp_test_set_decoded.csv"
+  OUTPUT_DIR: "../output"
+  MAX_ENTRY_CONCURRENCY: 125       # 同时处理几条种子数据
+  MAX_LLM_CONCURRENCY: 150        # LLM 调用全局并发上限
+  MAX_SEARCH_CONCURRENCY: 60     # Serper API 全局并发上限
+  MAX_VISIT_CONCURRENCY: 10       # Jina Reader 全局并发上限
+  THREAD_POOL_SIZE: 300           # asyncio 默认线程池大小（所有 to_thread 调用共享）；
+                                  # 必须 >= MAX_LLM_CONCURRENCY + MAX_SEARCH_CONCURRENCY + MAX_VISIT_CONCURRENCY，
+                                  # 否则上述信号量实际被线程池挤占而失效
+  STEP1_MAX_TURNS: 10            # Step1 Agent 最大交互轮次
+  STEP2_MAX_TURNS: 12            # Step2 Agent 最大交互轮次
+  STEP4_MAX_TURNS: 10            # Step4 校验 Agent 最大交互轮次
+  STEP1_MAX_ENTITIES: 8         # 每条种子最多找多少相似实体
+  STEP1_MIN_ENTITIES: 4         # 每条种子最少的相似实体数；续跑时若 done.marker 已存在但实体不足会触发补写，首次运行也会校验；设为 0 关闭
+  STEP1_EXTEND_MAX_ROUNDS: 3    # step1 内部补写循环最多跑几轮 agent-loop（含首轮）
+  STEP2_CONDITION_THRESHOLD: 0.7 # 条件匹配率阈值（>=80%算有效）
+  CONTEXT_TOKEN_LIMIT: 256000    # Agent 上下文压缩阈值（字符数/2 估算 token）
+  LLM_MAX_TOKENS: 32768          # LLM 单次调用最大输出 tokens（reasoning 模型需留足推理预算，不要低于 8192）
+  # Step5 改写任务的 max_tokens 专项覆盖 LLM_MAX_TOKENS。
+  # 对 reasoning 模型，max_tokens 同时是推理 + 输出预算：reasoning 会吃掉大半，
+  # 剩下的才能用来输出带 <<<JSON_START>>>/<<<JSON_END>>> 标记的最终结果。
+  # 实测 8192 不够（常在写完 <<<JSON_START>>> 后被截断，缺 <<<JSON_END>>>
+  # 导致 parse 失败），16384 给 reasoning + 输出都留足余量，同时仍显著小于
+  # 全局 agent-loop 用的预算，保留"step5 单次调用比 step1/2/4 更快"的收益。
+  STEP5_MAX_TOKENS: 16384
+  LLM_PARSE_MAX_RETRIES: 2       # LLM 输出解析失败时，回传错误让模型重新输出的最大次数
+  ENTRY_MAX_RETRIES: 2           # entry 级瞬时异常的最大重试次数
+  LLM_API_MAX_RETRIES: 3         # 单次 LLM API 调用的最大重试次数
+  MAX_TOOL_CONTINUOUS_FAILURE: 20 # Serper/Jina 接口连续失败多少次后终止整个管线
+  MAX_LLM_CONTINUOUS_FAILURE: 250 # LLM 接口连续失败多少次后终止整个管线
+  # —— 连接池中毒保护 ——
+  # 累计连续 N 次 APIConnectionError 后，原地重建 OpenAI/httpx 客户端
+  # 以清空可能被 RST 污染的 keep-alive 连接池。
+  # 只计连接级错误，不含 BadRequest/RateLimit；任意一次成功即清零。
+  # 设为 0 或负值则关闭该保护。
+  LLM_RECREATE_ON_CONN_ERRORS: 3
+  # —— httpx keep-alive 池大小 ——
+  # 连接池内保温复用的 TCP 连接数上限（httpx.Limits.max_keepalive_connections）。
+  # 在代理/中间设备会周期性 RST 空闲连接的网络环境下，这个值必须显著小于
+  # MAX_LLM_CONCURRENCY，否则大量空闲连接在被 RST 后仍被下一次请求复用，
+  # 会瞬间爆出一批 APIConnectionError（表现为"批量连接错误 → 重建/重试"循环）。
+  # 默认 20 对齐 httpx 自身默认值，也对齐运行良好的对照脚本
+  # (OpenClawDataPipeline/generate_user_profile.py) 的 keep-alive 规模。
+  # 总连接上限另由 http_max_connections 控制（= MAX_LLM_CONCURRENCY，保证不排队）。
+  LLM_MAX_KEEPALIVE_CONNECTIONS: 20
+  # —— TCP 连接状态监控 ——
+  # 后台线程周期性调用 netstat -an，把全机 TCP 状态分布（ESTABLISHED /
+  # TIME_WAIT / CLOSE_WAIT 等）记到 output/tcp_monitor.log，用来事后对齐
+  # LLM 爆发时间点前后的连接池变化，判定是端口耗尽还是连接池中毒。
+  # 同时在 LLM 客户端重建 / 熔断触发时同步打一行当前 TCP 状态到 stdout。
+  TCP_MONITOR_ENABLED: true
+  TCP_MONITOR_INTERVAL_SEC: 10   # 采样间隔（秒）；越小越能抓到瞬时爆发，但开销略增
+  PROGRESS_SNAPSHOT_INTERVAL: 60  # 进度追踪：每隔多少秒记录一行到 jsonl（默认 60s）
+  PROGRESS_CHART_INTERVAL: 300    # 进度追踪：每隔多少秒更新 HTML 图表（默认 300s）
+
+prompt_config:
+  STEP1_SYSTEM: "prompts/step1_system.md"
+  STEP1_USER: "prompts/step1_user.md"
+  STEP2_SYSTEM: "prompts/step2_system.md"
+  STEP2_USER: "prompts/step2_user.md"
+  STEP3_GENERATE: "prompts/step3_generate.md"
+  STEP4_SYSTEM: "prompts/step4_system.md"
+  STEP4_USER: "prompts/step4_user.md"
+  STEP5_PARAPHRASE: "prompts/step5_paraphrase.md"
+  VISIT_SUMMARIZE: "prompts/visit_summarize.md"
+  AGENT_FINAL_TURN: "prompts/agent_final_turn.md"  # 达到 max_turns 仍在工具调用时，追加一轮用此提示词强制产出最终 JSON

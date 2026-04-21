@@ -125,18 +125,20 @@ def check_jina_connection(url: str = "https://example.com", timeout: int = 20) -
 
     try:
         if not serper_key and not jina_key:
-            # 代理模式：随机挑同一索引的 (key, url) 组合
+            # 代理模式：从 LLM_BASE_URL 中自动过滤出含 yibuapi.com 的同索引对，
+            # 再随机挑一组调用
             assert (
                 isinstance(llm_api_keys, list) and isinstance(llm_base_urls, list)
                 and len(llm_api_keys) == len(llm_base_urls) and len(llm_api_keys) > 0
             ), "LLM_API_KEY / LLM_BASE_URL 必须是等长非空 list"
-            idx = random.randrange(len(llm_api_keys))
-            llm_api_key = llm_api_keys[idx]
-            llm_base_url = llm_base_urls[idx]
-            assert "yibuapi.com" in (llm_base_url or ""), (
-                "SERPER_KEY/JINA_KEY 为空时 LLM_BASE_URL 必须含 yibuapi.com"
+            yibu_pairs = [
+                (k, u) for k, u in zip(llm_api_keys, llm_base_urls)
+                if k and u and "yibuapi.com" in u
+            ]
+            assert yibu_pairs, (
+                "SERPER_KEY/JINA_KEY 为空时，LLM_BASE_URL 中至少要有一组含 yibuapi.com"
             )
-            assert llm_api_key, "yibuapi 代理模式需要非空 LLM_API_KEY"
+            llm_api_key, llm_base_url = random.choice(yibu_pairs)
             print(f"[test_jina] proxy picked url={llm_base_url}")
             return _check_proxy(llm_api_key, llm_base_url, url, timeout)
         # 直连模式

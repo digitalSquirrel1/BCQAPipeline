@@ -6,9 +6,10 @@ Web tools: Serper (search) + Jina Reader (visit/read URL).
   - 直连模式: SERPER_KEY 和 JINA_KEY 同时非空，直接调用 google.serper.dev 和
     r.jina.ai。
   - yibuapi 代理模式: SERPER_KEY 和 JINA_KEY 同时为空（null），LLM_BASE_URL
-    是等长的 list，每个元素必须含 "yibuapi.com"，两个 API 都通过 yibuapi
-    域名下的代理端点调用，使用 LLM_API_KEY list 中同索引位置的值作为 Bearer
-    token。每次调用前随机挑一个索引以分散单接口并发限制。
+    是等长的 list，只要其中至少一组 URL 含 "yibuapi.com" 即可；初始化时会
+    自动过滤出所有含 yibuapi.com 的 (key, url) 同索引对，两个 API 都通过
+    yibuapi 域名下的代理端点调用，使用同索引位置的 LLM_API_KEY 作为 Bearer
+    token。每次调用前随机挑一个 yibuapi 端点以分散单接口并发限制。
 """
 
 import http.client
@@ -66,16 +67,18 @@ class WebTools:
                 f"llm_api_keys 和 llm_base_urls 必须等长且非空："
                 f"len(keys)={len(llm_api_keys)}, len(urls)={len(llm_base_urls)}"
             )
-            for url in llm_base_urls:
-                assert url and "yibuapi.com" in url, (
-                    f"yibuapi 代理模式要求每个 LLM_BASE_URL 包含 'yibuapi.com'，"
-                    f"当前: {url!r}"
-                )
-            for key in llm_api_keys:
-                assert key, "yibuapi 代理模式要求每个 LLM_API_KEY 非空"
+            # 仅保留 URL 含 yibuapi.com 的同索引 (key, url) 对
+            yibu_pairs = [
+                (k, u) for k, u in zip(llm_api_keys, llm_base_urls)
+                if k and u and "yibuapi.com" in u
+            ]
+            assert yibu_pairs, (
+                "yibuapi 代理模式要求 LLM_BASE_URL 中至少有一组含 'yibuapi.com'，"
+                f"当前: {llm_base_urls!r}"
+            )
             self._proxy_mode = True
             self._proxy_endpoints: list[tuple[str, str]] = []
-            for key, url in zip(llm_api_keys, llm_base_urls):
+            for key, url in yibu_pairs:
                 parsed = urlparse(url)
                 base = f"{parsed.scheme}://{parsed.netloc}"
                 self._proxy_endpoints.append((base, f"Bearer {key}"))

@@ -9,5 +9,5 @@ build/
 .idea/
 .vscode/
 *.tmp
-config/running.yaml
 logs/*
+config/running.yaml
